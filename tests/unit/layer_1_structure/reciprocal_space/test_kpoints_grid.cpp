@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
+#include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_1_structure/reciprocal_space/kpoints_grid.hpp"
 
 using namespace q3;
@@ -109,4 +110,38 @@ TEST(KPoints, UniformWeights) {
         EXPECT_NEAR(kpoint_grid[kpoint_index].weight, expected_w, 1e-12)
             << "k-point " << kpoint_index << " has unexpected weight";
     }
+}
+
+/**
+ * Cartesian coordinates are the crystal coordinates along the reciprocal
+ * lattice vectors, in units of 2π/a. On the FCC cell b₁ = (−1, −1, 1), so the
+ * point (½, 0, 0) sits at (−½, −½, ½).
+ */
+TEST(KPoints, CartesianCoordinatesFollowTheReciprocalLattice) {
+    Crystal crystal_structure;
+    crystal_structure.set_from_lattice_type(2, 10.2);
+    crystal_structure.compute_derived_quantities();
+    const Matrix3x3& reciprocal = crystal_structure.reciprocal_lattice_vectors();
+
+    KPointsGrid kpoint_grid;
+    for (const Vector3D& coordinates : {Vector3D{0.5, 0.0, 0.0}, Vector3D{0.25, -0.5, 0.125}}) {
+        KPoint kpoint;
+        kpoint.coordinates = coordinates;
+        kpoint_grid.add_kpoint(kpoint);
+    }
+    for (int kpoint_index = 0; kpoint_index < kpoint_grid.number_of_kpoints(); ++kpoint_index) {
+        const Vector3D& fractional = kpoint_grid[kpoint_index].coordinates;
+        const Vector3D cartesian =
+            kpoint_grid.cartesian_coordinates(kpoint_index, crystal_structure);
+        const Vector3D expected = reciprocal[0] * fractional.x + reciprocal[1] * fractional.y +
+                                  reciprocal[2] * fractional.z;
+        for (int dimension = 0; dimension < 3; ++dimension) {
+            EXPECT_NEAR(cartesian[dimension], expected[dimension], 1e-14)
+                << "k-point " << kpoint_index << ", dimension " << dimension;
+        }
+    }
+    const Vector3D half_b1 = kpoint_grid.cartesian_coordinates(0, crystal_structure);
+    EXPECT_NEAR(half_b1.x, -0.5, 1e-14);
+    EXPECT_NEAR(half_b1.y, -0.5, 1e-14);
+    EXPECT_NEAR(half_b1.z, 0.5, 1e-14);
 }

@@ -25,7 +25,7 @@ TEST(XCFunctional, PZ_ExchangeEnergy) {
 
     std::vector<Real> rho = {rho_val};
     std::vector<Real> vxc(1), exc(1);
-    xc->compute(rho, vxc, exc);
+    xc->pointwise().compute(rho, vxc, exc);
 
     /**
      * Exchange energy per particle in Ry: -2 * 0.4582/rs (Ry = 2*Hartree)
@@ -41,7 +41,7 @@ TEST(XCFunctional, ZeroDensity) {
     auto xc = XCFunctionalFactory::create("PZ");
     std::vector<Real> rho = {0.0, 0.0};
     std::vector<Real> vxc(2), exc(2);
-    xc->compute(rho, vxc, exc);
+    xc->pointwise().compute(rho, vxc, exc);
 
     EXPECT_NEAR(vxc[0], 0.0, 1e-15);
     EXPECT_NEAR(exc[0], 0.0, 1e-15);
@@ -59,7 +59,7 @@ TEST(XCFunctional, PotentialMoreNegative) {
 
     std::vector<Real> rho = {rho_val};
     std::vector<Real> vxc(1), exc(1);
-    xc->compute(rho, vxc, exc);
+    xc->pointwise().compute(rho, vxc, exc);
 
     // vxc should be more negative than exc for LDA exchange
     EXPECT_LT(vxc[0], exc[0]);
@@ -135,17 +135,17 @@ TEST(XCFunctional, SpinPolarizedPBEIsFiniteWhereTheTotalGradientVanishes) {
     std::vector<Real> gradient_up_up, gradient_up_down, gradient_down_down;
     std::vector<Real> energy_density;
 
-    ASSERT_NO_THROW(xc->compute_gradient_corrected_spin(density_up,
-                                                        density_down,
-                                                        sigma_up_up,
-                                                        sigma_up_down,
-                                                        sigma_down_down,
-                                                        potential_up,
-                                                        potential_down,
-                                                        gradient_up_up,
-                                                        gradient_up_down,
-                                                        gradient_down_down,
-                                                        energy_density));
+    ASSERT_NO_THROW(xc->pointwise().compute_gradient_corrected_spin(density_up,
+                                                                    density_down,
+                                                                    sigma_up_up,
+                                                                    sigma_up_down,
+                                                                    sigma_down_down,
+                                                                    potential_up,
+                                                                    potential_down,
+                                                                    gradient_up_up,
+                                                                    gradient_up_down,
+                                                                    gradient_down_down,
+                                                                    energy_density));
 
     constexpr Real relative_tolerance = 1e-9;
     auto expect_close = [relative_tolerance](Real actual, Real expected, const char* name) {

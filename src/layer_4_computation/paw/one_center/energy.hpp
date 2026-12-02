@@ -41,7 +41,7 @@
 #include "layer_0_core/math/spherical/harmonics.hpp"
 #include "layer_0_core/types/constants.hpp"
 #include "layer_0_core/types/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/paw/one_center/angular_grid.hpp"
 #include "layer_4_computation/paw/one_center/densities.hpp"
 #include "layer_4_computation/paw/one_center/gradient.hpp"
@@ -159,7 +159,7 @@ inline void compute_one_center_xc(const std::vector<std::vector<Real>>& density_
                                   int mesh_size,
                                   const std::vector<AngularPoint>& angular_grid,
                                   const std::vector<std::vector<Real>>& harmonics,
-                                  const XCFunctional& functional,
+                                  const PointwiseExchangeCorrelation& functional,
                                   Real& energy,
                                   std::vector<std::vector<Real>>& potential_lm) {
     int number_of_lm = static_cast<int>(density_channels.size());
@@ -232,7 +232,7 @@ inline void compute_one_center_xc_gradient_corrected(
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
     const std::vector<std::vector<std::array<Real, 3>>>& harmonic_gradients,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     Real& energy,
     std::vector<std::vector<Real>>& potential_lm,
     std::vector<std::vector<Real>>& radial_weight_lm,
@@ -363,7 +363,7 @@ inline void compute_one_center_xc_spin(
     int mesh_size,
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     Real& energy,
     std::vector<std::vector<std::vector<Real>>>& potential_lm_by_spin) {
     int number_of_lm = static_cast<int>(density_channels_by_spin[0].size());
@@ -451,7 +451,7 @@ inline void compute_one_center_xc_gradient_corrected_spin(
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
     const std::vector<std::vector<std::array<Real, 3>>>& harmonic_gradients,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     Real& energy,
     std::vector<std::vector<std::vector<Real>>>& potential_lm_by_spin,
     std::vector<std::vector<std::vector<Real>>>& radial_weight_lm_by_spin,
@@ -609,7 +609,7 @@ inline OneCenterEnergy compute_one_center_energy(
     const OneCenterDensities& densities,
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     const std::vector<std::vector<std::array<Real, 3>>>* harmonic_gradients = nullptr,
     const OneCenterOptions& options = {}) {
     OneCenterEnergy result;
@@ -743,7 +743,7 @@ inline std::vector<OneCenterEnergy> compute_one_center_energy_spin(
     const std::vector<OneCenterDensities>& densities_by_spin,
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     const std::vector<std::vector<std::array<Real, 3>>>* harmonic_gradients = nullptr,
     const OneCenterOptions& options = {}) {
     std::vector<OneCenterEnergy> result(2);
@@ -904,7 +904,7 @@ inline OneCenterEnergy compute_one_center_energy_either_mode(
     const OneCenterDensities& densities,
     const std::vector<AngularPoint>& angular_grid,
     const std::vector<std::vector<Real>>& harmonics,
-    const XCFunctional& functional,
+    const PointwiseExchangeCorrelation& functional,
     const std::vector<std::vector<std::array<Real, 3>>>* harmonic_gradients = nullptr,
     const OneCenterOptions& options = {}) {
     if (functional.number_of_spin_components() < 2) {

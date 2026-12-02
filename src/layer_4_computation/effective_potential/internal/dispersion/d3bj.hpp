@@ -20,8 +20,10 @@
  *        E8 = sum_{pairs, images} C8_ij / (r_ij^8 + R0_ij^8)
  *      and BJ damping radius R0_ij = a1*sqrt(3*r2r4_i*r2r4_j) + a2.
  *
- * Functional-specific (a1, a2, s8) parameters below are PBE's, matching the
- * only functional Q3 currently ships; s6 = 1 always for BJ damping.
+ * Functional-specific (a1, a2, s8) parameters below are PBE's, and no other
+ * set is implemented; s6 = 1 always for BJ damping. parameter_set() names the
+ * set, and create_dispersion_calculator() gives this calculator only to a
+ * functional meant to be used with it (XCFunctional::dispersion_parameter_set()).
  *
  * Only elements in d3bj_reference_data.hpp are supported; species outside
  * that set fail loudly rather than silently contributing zero dispersion.
@@ -47,6 +49,11 @@ class D3BJDispersionCalculator : public DispersionCalculator {
 
     [[nodiscard]] std::string name() const override {
         return "d3bj";
+    }
+
+    /// The functional whose (a1, a2, s8) this calculator holds, as functionals name the set.
+    [[nodiscard]] static std::string parameter_set() {
+        return "pbe";
     }
 
     /// Total D3(BJ) dispersion energy correction, in Rydberg.

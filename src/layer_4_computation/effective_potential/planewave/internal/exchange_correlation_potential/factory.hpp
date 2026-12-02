@@ -15,7 +15,7 @@
 
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/gradient_corrected.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/init.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/local_density.hpp"
@@ -23,9 +23,10 @@
 namespace q3 {
 
 inline std::unique_ptr<ExchangeCorrelationPotentialCalculator>
-create_exchange_correlation_potential_calculator(const PlanewaveBasis& planewave_basis,
-                                                 const Crystal& crystal_structure,
-                                                 const XCFunctional& exchange_correlation) {
+create_exchange_correlation_potential_calculator(
+    const PlanewaveBasis& planewave_basis,
+    const Crystal& crystal_structure,
+    const PointwiseExchangeCorrelation& exchange_correlation) {
     if (exchange_correlation.requires_density_gradient()) {
         return std::make_unique<GradientCorrectedExchangeCorrelationPotentialCalculator>(
             planewave_basis, crystal_structure, exchange_correlation);

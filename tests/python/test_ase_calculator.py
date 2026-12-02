@@ -276,3 +276,113 @@ def test_a_deck_run_as_written_gives_the_engines_structure_and_is_the_first_step
     )
     assert atoms.get_stress().shape == (6,)
     assert (tmp_path / "calls.log").read_text().count("run") == 1
+
+
+# ── A flagged derivative is never cached ─────────────────────────────────────
+
+"""
+ASE answers ``get_forces()`` from ``calculator.results`` without calling
+``calculate()`` when the key is already there. So a derivative the engine flags
+as incomplete must not be stored by a call that asked for something else, or
+the refusal a fresh ``get_forces()`` gives is bypassed by asking for the energy
+first.
+"""
+
+
+def _results_with_derivatives(incomplete: dict) -> Results:
+    """A converged two-atom result with forces and stress, flagged as `incomplete` says."""
+    return Results.model_validate(
+        {
+            "runtime_log": {"converged": True, "incomplete": incomplete},
+            "properties": {
+                "records": [
+                    {"name": "total_energy", "units": "Ry", "value": -15.5},
+                    {
+                        "name": "atomic_forces",
+                        "units": "Ry/a.u.",
+                        "values": [
+                            {"id": 1, "value": [0.1, 0.0, 0.0]},
+                            {"id": 2, "value": [-0.1, 0.0, 0.0]},
+                        ],
+                    },
+                    {
+                        "name": "stress_tensor",
+                        "units": "kbar",
+                        "value": [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+                    },
+                ]
+            },
+        }
+    )
+
+
+def _atoms_on_a_stand_in_run(tmp_path, results: Results):
+    """Two silicon atoms on a calculator whose binary run is replaced by `results`.
+
+    Returns the atoms and the list the stand-in appends to on every run.
+    """
+    ase = pytest.importorskip("ase")
+    template_path = tmp_path / "template.yml"
+    template_path.write_text("material: absent.json\ncontrol:\n  calculation: scf\n")
+    binary = tmp_path / "q3"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    calculator = Q3ASECalculator(
+        template_path, mode="subprocess", q3_binary=binary, workdir=tmp_path / "work"
+    )
+    runs = []
+
+    def stand_in_run(*arguments):
+        runs.append(arguments)
+        return results
+
+    calculator._run_binary = stand_in_run
+    atoms = ase.Atoms(
+        "Si2", positions=[(0.0, 0.0, 0.0), (1.3, 1.3, 1.3)], cell=(5.4, 5.4, 5.4), pbc=True
+    )
+    atoms.calc = calculator
+    return atoms, runs
+
+
+def test_incomplete_forces_are_refused_after_an_energy_call(tmp_path):
+    atoms, _ = _atoms_on_a_stand_in_run(
+        tmp_path, _results_with_derivatives({"forces": "provisional"})
+    )
+    atoms.get_potential_energy()
+    assert "forces" not in atoms.calc.results
+    with pytest.raises(IncompleteDerivativeError) as caught:
+        atoms.get_forces()
+    assert caught.value.quantity == "forces"
+
+
+def test_incomplete_forces_are_refused_after_a_stress_call(tmp_path):
+    """Only the forces are flagged: the stress is handed back, the forces are not."""
+    atoms, _ = _atoms_on_a_stand_in_run(
+        tmp_path, _results_with_derivatives({"forces": "provisional"})
+    )
+    assert atoms.get_stress().shape == (6,)
+    assert "forces" not in atoms.calc.results
+    with pytest.raises(IncompleteDerivativeError) as caught:
+        atoms.get_forces()
+    assert caught.value.quantity == "forces"
+
+
+def test_incomplete_stress_is_refused_after_a_forces_call(tmp_path):
+    """The same rule the other way round: only the stress is flagged."""
+    atoms, _ = _atoms_on_a_stand_in_run(
+        tmp_path, _results_with_derivatives({"stress": "provisional"})
+    )
+    assert atoms.get_forces().shape == (2, 3)
+    assert "stress" not in atoms.calc.results
+    with pytest.raises(IncompleteDerivativeError) as caught:
+        atoms.get_stress()
+    assert caught.value.quantity == "stress"
+
+
+def test_complete_forces_are_cached_by_an_energy_call(tmp_path):
+    """The guard costs a complete result nothing: one run answers energy and forces."""
+    atoms, runs = _atoms_on_a_stand_in_run(tmp_path, _results_with_derivatives({}))
+    atoms.get_potential_energy()
+    forces = atoms.get_forces()
+    assert np.allclose(forces[0], [0.1 * Coefficients.ry_bohr_to_eV_A, 0.0, 0.0])
+    assert len(runs) == 1

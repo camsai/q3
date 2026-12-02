@@ -24,6 +24,7 @@
  */
 
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -77,6 +78,26 @@ class BerkeleyGWExporter : public MeanFieldExporter {
                 projector_file.write_to_file(path);
             });
         }
+    }
+
+    /**
+     * Refused: BerkeleyGW's Sigma subtracts ⟨ψ|V_xc|ψ⟩, from vxc.dat or VXC,
+     * from eigenvalues it takes to contain exactly that. With a functional
+     * that reads the kinetic energy density the eigenvalues also contain
+     * ⟨ψ|−½∇·(v_τ∇)|ψ⟩, which neither file holds, so the quasiparticle energies
+     * would be wrong by that matrix element with every file well-formed.
+     */
+    void refuse_exchange_correlation_beyond_local_potential(
+        const std::string& functional_name,
+        const std::string& operator_beyond_local_potential) const override {
+        throw std::runtime_error(
+            "mean_field_export 'berkeleygw' cannot be written for the exchange-correlation "
+            "functional '" +
+            functional_name + "': its eigenvalues contain " + operator_beyond_local_potential +
+            ", and the exported V_xc (vxc.dat, VXC) is the local potential alone, so "
+            "BerkeleyGW would subtract the wrong exchange-correlation energy from every "
+            "band. Run the mean-field calculation to be exported with a functional of the "
+            "density and its gradient (an LDA or GGA), or set mean_field_export to 'none'.");
     }
 
     [[nodiscard]] std::string name() const override {

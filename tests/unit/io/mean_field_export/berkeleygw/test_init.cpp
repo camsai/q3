@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -207,4 +208,24 @@ TEST(BerkeleyGWExporter, ExportToDirectoryLeavesNoPotentialFilesWithoutTheirData
     EXPECT_FALSE(std::filesystem::exists(directory + "/VSC"));
 
     std::filesystem::remove_all(directory);
+}
+
+/**
+ * BerkeleyGW takes the exported V_xc for the whole exchange-correlation
+ * operator. With a functional that reads the kinetic energy density the
+ * eigenvalues also hold the −½∇·(v_τ∇) term, which no exported file does, so
+ * the export is refused, naming the functional, the term and what to do.
+ */
+TEST(BerkeleyGWExporter, RefusesAnOperatorBeyondTheLocalPotential) {
+    const BerkeleyGWExporter exporter;
+    try {
+        exporter.refuse_exchange_correlation_beyond_local_potential(
+            "tpss", "the kinetic-potential term -1/2 div(v_tau grad)");
+        FAIL() << "a V_xc that is not the whole operator must not be exported";
+    } catch (const std::runtime_error& refusal) {
+        const std::string message = refusal.what();
+        EXPECT_NE(message.find("'tpss'"), std::string::npos) << message;
+        EXPECT_NE(message.find("-1/2 div(v_tau grad)"), std::string::npos) << message;
+        EXPECT_NE(message.find("'none'"), std::string::npos) << message;
+    }
 }

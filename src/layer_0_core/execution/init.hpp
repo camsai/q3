@@ -154,6 +154,32 @@ class ExecutionPolicy {
     virtual int number_of_processes() const = 0;
 
     /**
+     * Index of this process among number_of_processes(), whatever process
+     * group it belongs to. 0 for a policy that runs in one process.
+     *
+     * Together with sum_over_all_processes() this is what a caller needs to
+     * deal out work that every process would otherwise repeat on identical
+     * data: each process takes the items whose index falls to it, leaves the
+     * others' slots at zero, and the sum makes every process's array whole.
+     */
+    virtual int process_index() const {
+        return 0;
+    }
+
+    /**
+     * Sum an array of real values over every process of the run, regardless of
+     * how the processes are grouped.
+     *
+     * Meant for arrays in which each element was computed by exactly one
+     * process and is zero on all the others. Such a sum adds zeros to one
+     * value and so returns that value bit for bit, in whatever order the
+     * implementation combines the processes. No-op for a single process.
+     *
+     * Collective: every process of the run must call it, with the same length.
+     */
+    virtual void sum_over_all_processes(Real* /*data*/, int /*number_of_elements*/) const {}
+
+    /**
      * Sum a rank-local element count across the process group.
      *
      * Distributed vector algorithms use this to distinguish the local slab

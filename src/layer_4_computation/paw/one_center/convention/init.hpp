@@ -30,7 +30,7 @@
 
 #include "layer_0_core/types/init.hpp"
 #include "layer_3_representation/pseudopotential/paw/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/paw/one_center/angular_grid.hpp"
 #include "layer_4_computation/paw/one_center/densities.hpp"
 #include "layer_4_computation/paw/one_center/energy.hpp"
@@ -46,7 +46,7 @@ struct ReferenceStateInputs {
     const std::vector<AngularPoint>* angular_grid{nullptr};
     const std::vector<std::vector<Real>>* harmonics{nullptr};
     const std::vector<std::vector<std::array<Real, 3>>>* harmonic_gradients{nullptr};
-    const XCFunctional* functional{nullptr};
+    const PointwiseExchangeCorrelation* functional{nullptr};
 };
 
 /**

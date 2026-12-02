@@ -26,6 +26,7 @@ namespace q3 {
  */
 class ReciprocalSpaceMixer : public Mixer {
   public:
+    using Mixer::mix;
     using Mixer::Mixer;
 
     void initialize(const MixerEnvironment& environment) override {
@@ -42,7 +43,9 @@ class ReciprocalSpaceMixer : public Mixer {
 
     void mix(const std::vector<std::vector<Real>>& input_density,
              std::vector<std::vector<Real>>& output_density,
-             int number_of_spin_components) override {
+             int number_of_spin_components,
+             AuxiliaryMixingVector& auxiliary) override {
+        require_matching_auxiliary_sides(auxiliary);
         /**
          * A density-dependent preconditioner needs the TOTAL real-space density,
          * and it needs it here: mix() receives (ρ↑, ρ↓), and the rotation to
@@ -79,7 +82,8 @@ class ReciprocalSpaceMixer : public Mixer {
 
         {
             StageTimer stage_timer("mixing.update");
-            mix_in_reciprocal_space(input_density_g, output_density_g, number_of_spin_components);
+            mix_in_reciprocal_space(
+                input_density_g, output_density_g, number_of_spin_components, auxiliary);
         }
 
         /**
@@ -147,15 +151,27 @@ class ReciprocalSpaceMixer : public Mixer {
         }
     }
 
+    /// The density-only step, as `mix()` takes it with no auxiliary vector.
+    void mix_in_reciprocal_space(std::vector<std::vector<Complex>>& input_density_g,
+                                 const std::vector<std::vector<Complex>>& output_density_g,
+                                 int number_of_spin_components) {
+        AuxiliaryMixingVector no_auxiliary;
+        mix_in_reciprocal_space(
+            input_density_g, output_density_g, number_of_spin_components, no_auxiliary);
+    }
+
     /**
      * Perform one mixing step in G-space.
      * @param input_density_g  input density in G-space (modified in-place with the mixed result).
      * @param output_density_g output density in G-space.
      * @param number_of_spin_components number of spin components.
+     * @param auxiliary        vector mixed in the same step; its `output` is the mixed
+     *                         vector on return. Empty when only the density is mixed.
      */
     virtual void mix_in_reciprocal_space(std::vector<std::vector<Complex>>& input_density_g,
                                          const std::vector<std::vector<Complex>>& output_density_g,
-                                         int number_of_spin_components) = 0;
+                                         int number_of_spin_components,
+                                         AuxiliaryMixingVector& auxiliary) = 0;
 
   protected:
     /**

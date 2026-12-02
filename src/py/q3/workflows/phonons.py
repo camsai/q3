@@ -176,7 +176,9 @@ def run_gamma_phonons_workflow(
     phonons.run()
     phonons.read(acoustic=apply_acoustic_sum_rule, symmetrize=3)
 
-    frequencies_ev, eigenvectors = phonons.band_structure([[0.0, 0.0, 0.0]], modes=True)
+    # An array, not a nested list: ASE documents the q-point path as an ndarray,
+    # and from 3.30 it reads the path's shape.
+    frequencies_ev, eigenvectors = phonons.band_structure(np.array([[0.0, 0.0, 0.0]]), modes=True)
     frequencies_ev = frequencies_ev[0]
     eigenvectors = eigenvectors[0]
 

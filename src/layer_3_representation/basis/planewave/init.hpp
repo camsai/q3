@@ -223,16 +223,10 @@ class PlanewaveBasis {
          * that costs a few empty sticks and never drops a plane wave.
          */
         if (band_size > 1) {
-            const auto& reciprocal = crystal_structure.reciprocal_lattice_vectors();
             Real largest_k = 0.0;
             for (int index = 0; index < kpoint_grid.number_of_kpoints(); ++index) {
-                const auto& k = kpoint_grid[index].coordinates;
-                Vector3D k_cartesian;
-                for (int dimension = 0; dimension < 3; ++dimension) {
-                    k_cartesian[dimension] = k.x * reciprocal[0][dimension] +
-                                             k.y * reciprocal[1][dimension] +
-                                             k.z * reciprocal[2][dimension];
-                }
+                const Vector3D k_cartesian =
+                    kpoint_grid.cartesian_coordinates(index, crystal_structure);
                 largest_k = std::max(largest_k, std::sqrt(k_cartesian.norm2()));
             }
             Real cutoff_radius =

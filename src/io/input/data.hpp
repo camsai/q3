@@ -158,6 +158,13 @@ struct InputData {
     // K-points
     int kpoint_grid_dimension_1 = 1, kpoint_grid_dimension_2 = 1, kpoint_grid_dimension_3 = 1;
     int kpoint_grid_shift_1 = 0, kpoint_grid_shift_2 = 0, kpoint_grid_shift_3 = 0;
+    /**
+     * Whether the input stated a Monkhorst-Pack grid (YAML `method.scf.kgrid.dimensions`,
+     * QE `K_POINTS automatic`) rather than leaving the 1x1x1 default above. A
+     * non-self-consistent run has no k-point set of its own to fall back on, so
+     * it reads this to tell a grid asked for from a missing one.
+     */
+    bool kpoint_grid_set_by_input = false;
 
     // Pseudopotential directory
     std::string pseudopotential_directory = "./";

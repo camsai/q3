@@ -13,9 +13,9 @@ class Incomplete(BaseModel):
     )
     forces: str | None = None
     """
-    Why the forces are incomplete: a force term Q3 cannot yet compute was left out.
+    Why the forces are incomplete: a force term Q3 cannot yet compute was left out, such as the one an exchange-correlation functional says it does not differentiate.
     """
     stress: str | None = None
     """
-    Why the stress is incomplete: a stress term was left out, or the topology skipped the stress entirely, in which case there is no stress_tensor or pressure record.
+    Why the stress is incomplete: a stress term was left out, or the stress was skipped entirely, by the topology or because the exchange-correlation functional has no point-by-point form, in which case there is no stress_tensor or pressure record.
     """

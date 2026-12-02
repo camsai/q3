@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "layer_0_core/logging/init.hpp"
+#include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_1_structure/reciprocal_space/kpoint.hpp"
 
 namespace q3 {
@@ -76,6 +77,16 @@ class KPointsGrid {
     }
     [[nodiscard]] const KPoint& operator[](int index) const {
         return kpoints_[index];
+    }
+
+    /**
+     * The k-point's Cartesian coordinates, in units of 2π/a like a G-vector's
+     * `g_cart`: its crystal coordinates times the rows of the crystal's
+     * reciprocal lattice vectors.
+     */
+    [[nodiscard]] Vector3D cartesian_coordinates(int kpoint_index,
+                                                 const Crystal& crystal_structure) const {
+        return crystal_structure.cartesian_kpoint(kpoints_[kpoint_index].coordinates);
     }
 
     /**

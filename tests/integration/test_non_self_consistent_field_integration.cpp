@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -211,5 +213,101 @@ TEST(NonSelfConsistentFieldIntegration, APassOverSeveralKPointsKeepsItsTolerance
     for (size_t band = 0; band < number_of_occupied_bands; band++) {
         EXPECT_NEAR(second_in_both[band], second_alone[band], 1.0e-10) << "band " << band + 1;
     }
+    std::filesystem::remove_all(directory);
+}
+
+/**
+ * ── A pass on a grid is reduced by symmetry, and loses nothing by it ───────
+ *
+ * An NSCF grid is usually much denser than the SCF's, so it is reduced to its
+ * irreducible wedge exactly as the SCF's grid is, unless disable_symmetry
+ * keeps every point. Both passes diagonalize the same checkpointed potential,
+ * so every wedge point must carry the bands of the matching point of the full
+ * grid, and the weighted sum of the occupied bands -- what any integral over
+ * the zone reduces to -- must come out the same from 8 points as from 64.
+ */
+namespace {
+
+/// Whether two crystal-coordinate k-points are the same point of the zone.
+bool same_kpoint(const std::vector<double>& first, const std::vector<double>& second) {
+    for (int axis = 0; axis < 3; axis++) {
+        const double difference = first[axis] - second[axis];
+        if (std::abs(difference - std::round(difference)) > 1.0e-8)
+            return false;
+    }
+    return true;
+}
+
+/// Σ_k w_k Σ_n ε_nk over the first `number_of_bands` bands, in rydberg.
+double weighted_band_sum(const generated::Results& results, size_t number_of_bands) {
+    double sum = 0.0;
+    const auto kpoints = find_record<generated::EigenvaluesAtKpoints>(results)->values;
+    for (const auto& kpoint : kpoints) {
+        const auto& energies = kpoint.eigenvalues.at(0).energies;
+        for (size_t band = 0; band < number_of_bands; band++)
+            sum += kpoint.weight.value() * energies.at(band);
+    }
+    return sum;
+}
+
+} // namespace
+
+TEST(NonSelfConsistentFieldIntegration, AGridIsReducedBySymmetryUnlessSymmetryIsDisabled) {
+    const std::string directory =
+        (std::filesystem::temp_directory_path() / "q3-silicon-non-self-consistent-grid").string();
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+
+    YAMLInputParser parser;
+    InputData scf_input =
+        parser.parse(std::string(EXAMPLES_DIR) + "/total_energy--semiconductor--silicon/nc.yml");
+    scf_input.wavefunction_energy_cutoff = 30.0;
+    scf_input.charge_density_energy_cutoff = 120.0;
+    scf_input.convergence_threshold = 1.0e-10;
+    scf_input.use_deterministic_fft_planning = true;
+    scf_input.compute_forces = false;
+    scf_input.compute_stress = false;
+    scf_input.output_directory = directory;
+    scf_input.prefix = "silicon_nc_grid";
+    ASSERT_TRUE(create_flavor("self_consistent_field")->run(scf_input).runtime_log.converged);
+
+    InputData nscf_input = scf_input;
+    nscf_input.calculation = "non_self_consistent_field";
+    nscf_input.kpoints_list.clear();
+    nscf_input.kpoint_grid_dimension_1 = 4;
+    nscf_input.kpoint_grid_dimension_2 = 4;
+    nscf_input.kpoint_grid_dimension_3 = 4;
+    nscf_input.kpoint_grid_shift_1 = 0;
+    nscf_input.kpoint_grid_shift_2 = 0;
+    nscf_input.kpoint_grid_shift_3 = 0;
+    nscf_input.kpoint_grid_set_by_input = true;
+    const generated::Results reduced = create_flavor("non_self_consistent_field")->run(nscf_input);
+    nscf_input.disable_symmetry = true;
+    const generated::Results full = create_flavor("non_self_consistent_field")->run(nscf_input);
+
+    const auto reduced_kpoints = find_record<generated::EigenvaluesAtKpoints>(reduced)->values;
+    const auto full_kpoints = find_record<generated::EigenvaluesAtKpoints>(full)->values;
+    ASSERT_EQ(full_kpoints.size(), 64u) << "symmetry disabled keeps every point of the grid";
+    // The Γ-centred 4x4x4 grid of FCC silicon has eight irreducible points.
+    ASSERT_EQ(reduced_kpoints.size(), 8u);
+
+    // Silicon's eight valence electrons fill four bands.
+    const size_t number_of_occupied_bands = 4;
+    for (const auto& wedge_point : reduced_kpoints) {
+        const auto match = std::find_if(
+            full_kpoints.begin(), full_kpoints.end(), [&wedge_point](const auto& grid_point) {
+                return same_kpoint(*wedge_point.kpoint, *grid_point.kpoint);
+            });
+        ASSERT_NE(match, full_kpoints.end()) << "every wedge point is a point of the grid";
+        for (size_t band = 0; band < number_of_occupied_bands; band++) {
+            EXPECT_NEAR(wedge_point.eigenvalues.at(0).energies.at(band),
+                        match->eigenvalues.at(0).energies.at(band),
+                        1.0e-8)
+                << "band " << band + 1;
+        }
+    }
+    EXPECT_NEAR(weighted_band_sum(reduced, number_of_occupied_bands),
+                weighted_band_sum(full, number_of_occupied_bands),
+                1.0e-8);
     std::filesystem::remove_all(directory);
 }

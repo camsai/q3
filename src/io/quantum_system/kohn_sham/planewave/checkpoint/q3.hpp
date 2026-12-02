@@ -7,7 +7,13 @@
  * eigenvalues, and optionally wavefunctions) to/from a binary file.
  * File format: magic number + version, then raw arrays. Version 2 added the
  * effective potential; version 3 adds the PAW on-site occupations after it,
- * which a version-2 file lacks and reads back as empty.
+ * which a version-2 file lacks and reads back as empty; version 4 adds the
+ * kinetic energy density τ and its potential v_τ after those.
+ *
+ * A file is written at the lowest version that holds its snapshot: version 4
+ * only when there is a τ to save, version 3 otherwise. A run whose functional
+ * does not read τ therefore writes the same bytes it wrote before version 4
+ * existed, and an older reader still opens it.
  *
  * Implements save/load from KohnShamQuantumSystemCheckpoint. When
  * save_wavefunctions is true, the snapshot must be a
@@ -27,7 +33,12 @@ namespace q3 {
 class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuantumSystemCheckpoint {
   public:
     static constexpr uint32_t MAGIC = 0x51334350; // "Q3CP"
-    static constexpr uint32_t VERSION = 3;
+    /// The first version that carries τ and v_τ after the PAW occupations.
+    static constexpr uint32_t VERSION_WITH_KINETIC_ENERGY_DENSITY = 4;
+    /// The version written for a snapshot without τ: the layout from before τ was carried.
+    static constexpr uint32_t VERSION_WITHOUT_KINETIC_ENERGY_DENSITY = 3;
+    /// The newest version this class writes and reads.
+    static constexpr uint32_t VERSION = VERSION_WITH_KINETIC_ENERGY_DENSITY;
 
     bool save(const std::string& filename,
               const KohnShamQuantumSystemSnapshot& snapshot,
@@ -36,11 +47,16 @@ class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuant
         if (!file_stream.is_open())
             return false;
 
-        write_header(file_stream, snapshot, save_wavefunctions);
+        const uint32_t version = version_for(snapshot);
+        write_header(file_stream, snapshot, save_wavefunctions, version);
         write_charge_density(file_stream, snapshot);
         write_eigenvalues(file_stream, snapshot);
         write_effective_potential(file_stream, snapshot);
         write_one_center_occupations(file_stream, snapshot);
+        if (version >= VERSION_WITH_KINETIC_ENERGY_DENSITY) {
+            write_field_by_spin(file_stream, snapshot.kinetic_energy_density_real);
+            write_field_by_spin(file_stream, snapshot.kinetic_potential_real);
+        }
 
         if (save_wavefunctions) {
             const auto* planewave_snapshot =
@@ -74,6 +90,12 @@ class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuant
         if (file_version >= 3) {
             read_one_center_occupations(file_stream, snapshot);
         }
+        // τ and v_τ are present only from the τ version on; an older file leaves them empty.
+        if (file_version >= VERSION_WITH_KINETIC_ENERGY_DENSITY) {
+            read_field_by_spin(
+                file_stream, snapshot.kinetic_energy_density_real, "kinetic energy density");
+            read_field_by_spin(file_stream, snapshot.kinetic_potential_real, "kinetic potential");
+        }
 
         if (has_wavefunctions) {
             auto* planewave_snapshot =
@@ -84,6 +106,13 @@ class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuant
         }
 
         return file_stream.good();
+    }
+
+    /// The lowest version that holds `snapshot`: the τ version when it carries τ or v_τ.
+    [[nodiscard]] static uint32_t version_for(const KohnShamQuantumSystemSnapshot& snapshot) {
+        const bool carries_kinetic_energy_density = !snapshot.kinetic_energy_density_real.empty() ||
+                                                    !snapshot.kinetic_potential_real.empty();
+        return carries_kinetic_energy_density ? VERSION : VERSION_WITHOUT_KINETIC_ENERGY_DENSITY;
     }
 
   private:
@@ -97,9 +126,10 @@ class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuant
 
     static void write_header(std::ofstream& file_stream,
                              const KohnShamQuantumSystemSnapshot& snapshot,
-                             bool save_wavefunctions) {
+                             bool save_wavefunctions,
+                             uint32_t version) {
         write_value(file_stream, MAGIC);
-        write_value(file_stream, VERSION);
+        write_value(file_stream, version);
         write_value(file_stream, snapshot.iteration);
         write_value(file_stream, snapshot.number_of_spin_components);
         write_value(file_stream, snapshot.number_of_bands);
@@ -235,6 +265,49 @@ class Q3PlanewaveKohnShamQuantumSystemCheckpoint : public PlanewaveKohnShamQuant
             read_value(file_stream, number_of_grid_points);
             potential_component.resize(number_of_grid_points);
             file_stream.read(reinterpret_cast<char*>(potential_component.data()),
+                             number_of_grid_points * sizeof(Real));
+        }
+    }
+
+    /// One real field per spin channel: the channel count, then each channel's length and values.
+    static void write_field_by_spin(std::ofstream& file_stream,
+                                    const std::vector<std::vector<Real>>& field_by_spin) {
+        int number_of_spin_components = static_cast<int>(field_by_spin.size());
+        write_value(file_stream, number_of_spin_components);
+        for (const auto& component : field_by_spin) {
+            int number_of_grid_points = static_cast<int>(component.size());
+            write_value(file_stream, number_of_grid_points);
+            file_stream.write(reinterpret_cast<const char*>(component.data()),
+                              number_of_grid_points * sizeof(Real));
+        }
+    }
+
+    /// Read what write_field_by_spin() wrote; a corrupt count fails the stream.
+    static void read_field_by_spin(std::ifstream& file_stream,
+                                   std::vector<std::vector<Real>>& field_by_spin,
+                                   const char* field_name) {
+        int number_of_spin_components;
+        read_value(file_stream, number_of_spin_components);
+        if (!file_stream.good() || number_of_spin_components < 0 || number_of_spin_components > 2) {
+            log::error("Checkpoint corrupt: the {} section declares {} spin component(s).",
+                       field_name,
+                       number_of_spin_components);
+            file_stream.setstate(std::ios::failbit);
+            return;
+        }
+        field_by_spin.assign(number_of_spin_components, {});
+        for (auto& component : field_by_spin) {
+            int number_of_grid_points;
+            read_value(file_stream, number_of_grid_points);
+            if (!file_stream.good() || number_of_grid_points < 0) {
+                log::error("Checkpoint corrupt: a {} channel declares {} grid point(s).",
+                           field_name,
+                           number_of_grid_points);
+                file_stream.setstate(std::ios::failbit);
+                return;
+            }
+            component.resize(number_of_grid_points);
+            file_stream.read(reinterpret_cast<char*>(component.data()),
                              number_of_grid_points * sizeof(Real));
         }
     }

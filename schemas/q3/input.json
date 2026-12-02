@@ -233,7 +233,7 @@
                             "minItems": 3,
                             "maxItems": 3,
                             "default": [1, 1, 1],
-                            "description": "Monkhorst-Pack grid dimensions [n1, n2, n3]"
+                            "description": "Monkhorst-Pack grid dimensions [n1, n2, n3]. Used by SCF, and by NSCF when control.kpoints_list is empty; reduced to the irreducible wedge by symmetry unless control.disable_symmetry is set"
                         },
                         "shifts": {
                             "type": "array",
@@ -462,7 +462,7 @@
                 },
                 "functional": {
                     "type": "string",
-                    "description": "Exchange-correlation functional, matched case-insensitively and recorded lower-cased: 'PZ' (alias 'LDA'), 'PBE', 'PBEsol', 'BLYP', 'revPBE', 'RPBE'; 'libxc:<X>:<C>' where each half is a LibXC id or a LibXC name (e.g. 'libxc:117:130' or 'libxc:gga_x_rpbe:gga_c_pbe'); or QE's 'XC-iii-jjj-kkk-lll' form. Unrecognized values throw. Omitted, the run uses the functional the pseudopotentials state, as pw.x does without input_dft; datasets that disagree, or state one Q3 does not map, are refused"
+                    "description": "Exchange-correlation functional, matched case-insensitively and recorded lower-cased: 'PZ' (alias 'LDA'), 'PBE', 'PBEsol', 'BLYP', 'revPBE', 'RPBE'; the meta-GGAs 'r2SCAN', 'SCAN', 'TPSS' (norm-conserving pseudopotentials, no stress); 'libxc:<X>:<C>' where each half is a LibXC id or a LibXC name (e.g. 'libxc:117:130' or 'libxc:gga_x_rpbe:gga_c_pbe'; a pair of meta-GGAs is a meta-GGA); or QE's 'XC-iii-jjj-kkk-lll' form; or a name a build-time add-on registered, with any arguments after its first ':' passed to it. Unrecognized values throw. Omitted, the run uses the functional the pseudopotentials state, as pw.x does without input_dft; datasets that disagree, or state one Q3 does not map, are refused"
                 },
                 "dispersion": {
                     "type": "string",
@@ -665,7 +665,7 @@
                 },
                 "kpoints_list": {
                     "type": "array",
-                    "description": "Explicit k-point list for NSCF calculations. Takes precedence over method.scf.kgrid when non-empty",
+                    "description": "Explicit k-point list for NSCF calculations, used as written (never symmetry-reduced). Takes precedence over method.scf.kgrid when non-empty; without it an NSCF runs on method.scf.kgrid, reduced to its irreducible wedge unless control.disable_symmetry is set",
                     "items": {
                         "type": "array",
                         "items": {

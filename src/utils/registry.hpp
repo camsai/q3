@@ -4,7 +4,8 @@
  * Registry — an ordered set of interchangeable implementations, found by name.
  *
  * Each plug-in point a build-time add-on can extend keeps one: input formats,
- * pseudopotential formats, PAW one-centre conventions, volumetric formats.
+ * pseudopotential formats, PAW one-centre conventions, volumetric formats,
+ * exchange-correlation functionals, model runtimes.
  * Core seeds its own entries the first time a registry is used, and an add-on
  * appends its entries from the registration function every entry point calls
  * before it reads any input (io/addon_registration.hpp). Nothing registers

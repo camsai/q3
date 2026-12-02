@@ -146,7 +146,7 @@ def test_the_density_of_states_is_read_by_esses_model():
     document = {
         "name": "density_of_states",
         "xAxis": {"label": "energy", "units": "Ry"},
-        "yAxis": {"label": "density of states", "units": "states/unitcell"},
+        "yAxis": {"label": "density of states", "units": "states/Ry/unitcell"},
         "xDataArray": [-1.0, 0.0],
         "yDataSeries": [[0.5, 1.5]],
         "legend": [],

@@ -20,17 +20,24 @@
 
 #include "io/pseudopotential/factory.hpp"
 #include "io/pseudopotential/upf_reader.hpp"
+#include "layer_0_core/execution/serial.hpp"
 #include "layer_3_representation/basis/planewave/pseudopotential/internal/projector_mapping_table.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/libxc.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
 #include "layer_4_computation/paw/one_center/scf_terms.hpp"
+#include "utils/mixed_species_one_center_case.hpp"
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace q3;
 using namespace q3::paw_one_center;
@@ -168,4 +175,238 @@ TEST(PawScfTermsTest, DIsTheDerivativeOfTheOneCenterEnergyThroughTheDriver) {
 
     EXPECT_NEAR(analytic, numerical, 1e-6 * std::max(1.0, std::abs(numerical)))
         << "D_ij is not ∂E/∂ρ_ij through the SCF driver";
+}
+
+namespace {
+
+/**
+ * Two halves of a stand-in for the sum over processes, so that a run on
+ * several processes can be replayed inside one.
+ *
+ * A real sum blocks until every process has contributed, which one process
+ * playing each part in turn cannot do. The replay is therefore made in two
+ * passes over the simulated processes: in the first, each adds its records to
+ * a shared total and is left with only its own; in the second, each is handed
+ * the finished total. What the second pass leaves in the terms is what that
+ * process would hold after the real sum.
+ */
+class CollectingProcessExecutionPolicy : public execution::SerialExecutionPolicy {
+  public:
+    CollectingProcessExecutionPolicy(int process_index,
+                                     int number_of_processes,
+                                     std::vector<Real>& total)
+        : process_index_(process_index), number_of_processes_(number_of_processes), total_(total) {}
+
+    int process_index() const override {
+        return process_index_;
+    }
+    int number_of_processes() const override {
+        return number_of_processes_;
+    }
+    void sum_over_all_processes(Real* data, int number_of_elements) const override {
+        total_.resize(static_cast<size_t>(number_of_elements), 0.0);
+        for (int index = 0; index < number_of_elements; index++)
+            total_[static_cast<size_t>(index)] += data[index];
+    }
+
+  private:
+    int process_index_;
+    int number_of_processes_;
+    std::vector<Real>& total_;
+};
+
+class DeliveringProcessExecutionPolicy : public execution::SerialExecutionPolicy {
+  public:
+    DeliveringProcessExecutionPolicy(int process_index,
+                                     int number_of_processes,
+                                     const std::vector<Real>& total)
+        : process_index_(process_index), number_of_processes_(number_of_processes), total_(total) {}
+
+    int process_index() const override {
+        return process_index_;
+    }
+    int number_of_processes() const override {
+        return number_of_processes_;
+    }
+    void sum_over_all_processes(Real* data, int number_of_elements) const override {
+        std::copy_n(total_.begin(), number_of_elements, data);
+    }
+
+  private:
+    int process_index_;
+    int number_of_processes_;
+    const std::vector<Real>& total_;
+};
+
+/// Everything the SCF reads from the terms, for an exact comparison.
+struct OneCenterTermsSnapshot {
+    Real energy;
+    std::array<Real, 4> branches;
+    std::vector<std::vector<Real>> d_corrections;
+
+    static OneCenterTermsSnapshot
+    of(const PawOneCenterTerms& terms, int number_of_atoms, int number_of_spins) {
+        OneCenterTermsSnapshot snapshot;
+        snapshot.energy = terms.energy();
+        const auto& branches = terms.branch_totals();
+        snapshot.branches = {branches.all_electron_hartree,
+                             branches.pseudo_hartree,
+                             branches.all_electron_xc,
+                             branches.pseudo_xc};
+        for (int spin = 0; spin < number_of_spins; spin++)
+            for (int atom_index = 0; atom_index < number_of_atoms; atom_index++)
+                snapshot.d_corrections.push_back(terms.d_correction(atom_index, spin));
+        return snapshot;
+    }
+};
+
+/**
+ * The terms as each of `number_of_processes` simulated processes would hold
+ * them, compared bit for bit against the single-process result.
+ */
+void expect_division_over_processes_changes_nothing(int number_of_spins, int number_of_processes) {
+    test_support::MixedSpeciesOneCenterCase mixed_case;
+    XC_LibXC functional{101, 130, number_of_spins}; // PBE, so the gradient path runs too
+    int number_of_atoms = mixed_case.crystal.number_of_atoms();
+
+    PawOneCenterTerms reference_terms;
+    reference_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    auto occupancies = mixed_case.occupancies_by_spin(reference_terms, number_of_spins);
+    auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
+    int row_capacity = mixed_case.row_capacity(reference_terms);
+    reference_terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+    auto reference = OneCenterTermsSnapshot::of(reference_terms, number_of_atoms, number_of_spins);
+    ASSERT_NE(reference.energy, 0.0);
+
+    std::vector<Real> total;
+    for (int process_index = 0; process_index < number_of_processes; process_index++) {
+        CollectingProcessExecutionPolicy policy{process_index, number_of_processes, total};
+        PawOneCenterTerms terms;
+        terms.distribute_atoms_over(policy);
+        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+        terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+        /**
+         * A process alone holds only its own atoms: with more than one
+         * process, no single share can already be the whole.
+         */
+        if (number_of_processes > 1)
+            EXPECT_NE(terms.energy(), reference.energy) << "process " << process_index;
+    }
+
+    for (int process_index = 0; process_index < number_of_processes; process_index++) {
+        DeliveringProcessExecutionPolicy policy{process_index, number_of_processes, total};
+        PawOneCenterTerms terms;
+        terms.distribute_atoms_over(policy);
+        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+        terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+        auto combined = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
+        EXPECT_EQ(combined.energy, reference.energy) << "process " << process_index;
+        EXPECT_EQ(combined.branches, reference.branches) << "process " << process_index;
+        EXPECT_EQ(combined.d_corrections, reference.d_corrections) << "process " << process_index;
+    }
+}
+
+} // namespace
+
+TEST(PawScfTermsTest, DividingTheAtomsOverProcessesLeavesEveryNumberBitIdentical) {
+    /**
+     * The one-center terms are dealt out atom by atom and put back together
+     * by a sum over processes. Energies, branch totals and D must not depend
+     * on how many processes shared the atoms -- not to a tolerance, exactly,
+     * because the SCF trajectory and the parity tests built on it are held
+     * bit for bit across rank counts. Two and three processes split the five
+     * atoms unevenly; seven leaves two processes with none.
+     */
+    for (int number_of_processes : {1, 2, 3, 7})
+        expect_division_over_processes_changes_nothing(1, number_of_processes);
+}
+
+TEST(PawScfTermsTest, DividingTheAtomsOverProcessesIsExactForTwoSpinChannelsToo) {
+    for (int number_of_processes : {2, 5})
+        expect_division_over_processes_changes_nothing(2, number_of_processes);
+}
+
+TEST(PawScfTermsTest, AnAtomOfANarrowerSpeciesKeepsItsOwnStrideInTheSharedRecord) {
+    /**
+     * Records are as wide as the widest species. A narrower atom's D must
+     * come back at its own size and equal to what the same atom gives in a
+     * cell where it is the only species, which is where a record read at the
+     * wrong stride would show.
+     */
+    test_support::MixedSpeciesOneCenterCase mixed_case;
+    XC_LibXC functional{101, 130};
+    PawOneCenterTerms mixed_terms;
+    mixed_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    auto occupancies = mixed_case.occupancies_by_spin(mixed_terms, 1);
+    int row_capacity = mixed_case.row_capacity(mixed_terms);
+    mixed_terms.update(mixed_case.crystal, occupancies[0], row_capacity);
+
+    constexpr int carbon_species_index = 2;
+    constexpr int carbon_atom_index = 2;
+    int carbon_channels = mixed_terms.number_of_channels(carbon_species_index);
+    ASSERT_LT(carbon_channels, row_capacity);
+    ASSERT_EQ(static_cast<int>(mixed_terms.d_correction(carbon_atom_index).size()),
+              carbon_channels * carbon_channels);
+
+    Crystal carbon_crystal;
+    carbon_crystal.set_from_lattice_type(1, 20.0);
+    carbon_crystal.add_species(AtomSpecies{"C", 1.0, 4.0, "C.upf"});
+    carbon_crystal.add_atom({0, {0.0, 0.0, 0.0}});
+    carbon_crystal.compute_derived_quantities();
+    PseudopotentialSet carbon_set;
+    carbon_set.push_back(load_paw("C"));
+    PawOneCenterTerms carbon_terms;
+    carbon_terms.build(carbon_crystal, carbon_set, functional);
+    Matrix<Real> carbon_occupancies;
+    carbon_occupancies.assign(1, carbon_channels * carbon_channels, 0.0);
+    for (int element = 0; element < carbon_channels * carbon_channels; element++)
+        carbon_occupancies[0][element] = occupancies[0][carbon_atom_index][element];
+    carbon_terms.update(carbon_crystal, carbon_occupancies, carbon_channels);
+
+    EXPECT_EQ(mixed_terms.d_correction(carbon_atom_index), carbon_terms.d_correction(0));
+}
+
+TEST(PawScfTermsTest, TheThreadCountLeavesEveryNumberBitIdentical) {
+    /**
+     * The atom loop is threaded, and the functional every thread evaluates is
+     * one shared object. Each atom writes its own record and the totals are
+     * added up afterwards in atom order, so one thread and several must give
+     * the same bits; a functional that kept its scratch arrays per object
+     * instead of per thread would not survive this comparison.
+     */
+#ifndef _OPENMP
+    GTEST_SKIP() << "built without OpenMP: the atom loop has one thread to compare";
+#else
+    for (int number_of_spins : {1, 2}) {
+        test_support::MixedSpeciesOneCenterCase mixed_case;
+        XC_LibXC functional{101, 130, number_of_spins};
+        int number_of_atoms = mixed_case.crystal.number_of_atoms();
+        PawOneCenterTerms terms;
+        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+        auto occupancies = mixed_case.occupancies_by_spin(terms, number_of_spins);
+        auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
+        int row_capacity = mixed_case.row_capacity(terms);
+
+        int threads_before = omp_get_max_threads();
+        omp_set_num_threads(1);
+        terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+        auto single_threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
+        for (int number_of_threads : {2, 5}) {
+            omp_set_num_threads(number_of_threads);
+            /**
+             * Repeated, because a race does not show on every pass: threads
+             * have to overlap inside the functional for it to corrupt anything.
+             */
+            for (int repeat = 0; repeat < 5; repeat++) {
+                terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+                auto threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
+                EXPECT_EQ(threaded.energy, single_threaded.energy) << number_of_threads;
+                EXPECT_EQ(threaded.branches, single_threaded.branches) << number_of_threads;
+                EXPECT_EQ(threaded.d_corrections, single_threaded.d_corrections)
+                    << number_of_threads;
+            }
+        }
+        omp_set_num_threads(threads_before);
+    }
+#endif
 }

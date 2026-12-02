@@ -46,6 +46,8 @@
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/gpu_fft_batch.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/gpu_kernels.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/init.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/factory.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/init.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/planewave_potential_utils.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/projector_set_provider.hpp"
 
@@ -175,6 +177,8 @@ class GPUPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicator 
 
         // Compute G-to-FFT mapping on CPU (same as serial).
         precompute_g_to_fft_mapping(number_of_plane_waves, g_vector_indices, planewave_basis_);
+        kinetic_potential_term_->prepare_kpoint(
+            kpoint_index, number_of_plane_waves, g_vector_indices);
 
         // Copy mapping to GPU.
         device_g_to_fft_mapping_ =
@@ -295,6 +299,14 @@ class GPUPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicator 
                                                    local_smooth_grid_points);
         }
 
+        /**
+         * 2b. The kinetic-energy-density term −½∇·(v_τ∇ψ) of a meta-GGA or
+         * machine-learned functional, applied on the host once the device is
+         * done; the null term, which waits for nothing, for every other functional.
+         */
+        kinetic_potential_term_->add_to(
+            input_wavefunctions, output_hamiltonian_wavefunctions, number_of_vectors);
+
         // 3. Nonlocal KB projectors via GPU BLAS (3× GEMM, always FP64).
         if (current_total_projectors_ > 0) {
             apply_nonlocal_projectors_double(input_wavefunctions,
@@ -400,6 +412,17 @@ class GPUPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicator 
                                              number_of_vectors);
         }
         device_backend_->synchronize();
+    }
+
+    /**
+     * Take v_τ for the current spin channel and apply it from now on through the
+     * GPU term, the serial term behind a device synchronization (see
+     * GPUAssignedPlanewaveKineticPotentialTerm). Until it is called the null term adds
+     * nothing. Call before prepare_kpoint().
+     */
+    void set_kinetic_potential(const std::vector<Real>& kinetic_potential) override {
+        kinetic_potential_term_ = create_assigned_planewave_kinetic_potential_term(
+            device_backend_, crystal_structure_, planewave_basis_, kpoint_grid_, kinetic_potential);
     }
 
     void invalidate_smooth_potential_cache() override {
@@ -1047,6 +1070,9 @@ class GPUPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicator 
     execution::gpu::blas::GPUBLAS& gpu_blas_;
     gpu::GPUFFTGrid* gpu_fft_grid_;
     std::shared_ptr<execution::gpu::device::GPUDeviceBackend> device_backend_;
+    /// −½∇·(v_τ∇ψ) of a functional of τ; adds nothing for every other functional.
+    std::unique_ptr<PlanewaveKineticPotentialTerm> kinetic_potential_term_ =
+        create_null_planewave_kinetic_potential_term();
     bool use_mixed_precision_ = false;
 
     // ─── Per-k-point state ────────────────────────────────────────────

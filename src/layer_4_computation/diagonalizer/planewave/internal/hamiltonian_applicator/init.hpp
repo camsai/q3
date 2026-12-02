@@ -84,6 +84,17 @@ class PlanewaveHamiltonianApplicator {
     }
 
     /**
+     * Hand over v_τ = ∂e/∂τ of the current spin channel, on the density grid, for
+     * the term −½∇·(v_τ∇ψ) a functional of the kinetic energy density adds to H.
+     * Only a run whose functional reads τ calls it; until then the applicator
+     * holds the null term and adds nothing.
+     *
+     * Every applicator applies it: the serial one through the density grid, the
+     * GPU one through the same serial term after a device synchronization.
+     */
+    virtual void set_kinetic_potential(const std::vector<Real>& kinetic_potential) = 0;
+
+    /**
      * Invalidate any cached smooth potential.
      * Called when the effective potential changes (e.g., at start of each SCF iteration).
      */

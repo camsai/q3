@@ -15,15 +15,17 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 #include <xc.h>
+#include <xc_funcs.h>
 
 #include "layer_0_core/execution/threading.hpp"
 #include "layer_0_core/math/tolerances.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/init.hpp"
 
 namespace q3 {
 
@@ -33,7 +35,7 @@ namespace q3 {
  * Can operate in both unpolarized (number_of_spin_components=1) and spin-polarized
  * (number_of_spin_components=2) modes.
  */
-class XC_LibXC : public XCFunctional {
+class XC_LibXC : public SemilocalExchangeCorrelationFunctional {
   public:
     /**
      * Construct from LibXC functional IDs.
@@ -112,6 +114,18 @@ class XC_LibXC : public XCFunctional {
 
     [[nodiscard]] std::string name() const override {
         return functional_name_;
+    }
+
+    /**
+     * "pbe" for PBE exchange with PBE correlation, under whichever name the
+     * pair was asked for ("pbe", "libxc:101:130", QE's XC- form); none for any
+     * other pair, since no other parameter set is known here.
+     */
+    [[nodiscard]] std::optional<std::string> dispersion_parameter_set() const override {
+        if (exchange_id_ == XC_GGA_X_PBE && correlation_id_ == XC_GGA_C_PBE) {
+            return "pbe";
+        }
+        return std::nullopt;
     }
 
     // ─── Unpolarized LDA ────────────────────────────────────────────────
@@ -265,15 +279,21 @@ class XC_LibXC : public XCFunctional {
         constexpr Real rho_threshold_gga = 1e-6;
         constexpr Real gradient_threshold_gga = 1e-10;
 
-        ensure_work_buffers_size(number_of_grid_points);
-        auto& exchange_energies = work_exchange_energies_;
-        auto& correlation_energies = work_correlation_energies_;
-        auto& exchange_potentials = work_exchange_potentials_;
-        auto& correlation_potentials = work_correlation_potentials_;
-        auto& vsigma_exchange = work_vsigma_exchange_;
-        auto& vsigma_correlation = work_vsigma_correlation_;
-        auto& absolute_density = work_absolute_density_;
-        auto& density_gradient_squared_clamped = work_density_gradient_squared_clamped_;
+        /**
+         * Bound to local references before the slice body below: a lambda run
+         * by another thread that named the thread-local buffers directly would
+         * reach that thread's own, not the caller's.
+         */
+        auto& work_buffers = work_buffers_of_calling_thread();
+        work_buffers.ensure_size(number_of_grid_points);
+        auto& exchange_energies = work_buffers.exchange_energies;
+        auto& correlation_energies = work_buffers.correlation_energies;
+        auto& exchange_potentials = work_buffers.exchange_potentials;
+        auto& correlation_potentials = work_buffers.correlation_potentials;
+        auto& vsigma_exchange = work_buffers.vsigma_exchange;
+        auto& vsigma_correlation = work_buffers.vsigma_correlation;
+        auto& absolute_density = work_buffers.absolute_density;
+        auto& density_gradient_squared_clamped = work_buffers.density_gradient_squared_clamped;
 
         auto* non_const_exchange = const_cast<xc_func_type*>(&func_x_);
         auto* non_const_correlation = const_cast<xc_func_type*>(&func_c_);
@@ -694,36 +714,42 @@ class XC_LibXC : public XCFunctional {
     std::string functional_name_;
 
     /**
-     * Cached work buffers to avoid per-call heap allocation in GGA methods.
-     * These are mutable because compute methods are const.
+     * Work buffers that spare the GGA methods a heap allocation per call.
+     *
+     * One set per thread rather than per functional. The PAW one-center terms
+     * evaluate the functional for several atoms at once, each on its own
+     * thread and each through the same functional object, and buffers held by
+     * that object would be written by all of them together.
      */
-    mutable std::vector<Real> work_exchange_energies_;
-    mutable std::vector<Real> work_correlation_energies_;
-    mutable std::vector<Real> work_exchange_potentials_;
-    mutable std::vector<Real> work_correlation_potentials_;
-    mutable std::vector<Real> work_vsigma_exchange_;
-    mutable std::vector<Real> work_vsigma_correlation_;
-    mutable std::vector<Real> work_absolute_density_;
-    mutable std::vector<Real> work_density_gradient_squared_clamped_;
+    struct WorkBuffers {
+        std::vector<Real> exchange_energies;
+        std::vector<Real> correlation_energies;
+        std::vector<Real> exchange_potentials;
+        std::vector<Real> correlation_potentials;
+        std::vector<Real> vsigma_exchange;
+        std::vector<Real> vsigma_correlation;
+        std::vector<Real> absolute_density;
+        std::vector<Real> density_gradient_squared_clamped;
 
-    /**
-     * Ensure all work buffers are at least number_of_grid_points in size.
-     * Only reallocates if the current size is insufficient.
-     */
-    void ensure_work_buffers_size(int number_of_grid_points) const {
-        auto ensure = [](std::vector<Real>& buffer, int size) {
-            if (static_cast<int>(buffer.size()) < size) {
-                buffer.resize(size);
+        /// Grow every buffer to at least `number_of_grid_points`; never shrinks.
+        void ensure_size(int number_of_grid_points) {
+            for (auto* buffer : {&exchange_energies,
+                                 &correlation_energies,
+                                 &exchange_potentials,
+                                 &correlation_potentials,
+                                 &vsigma_exchange,
+                                 &vsigma_correlation,
+                                 &absolute_density,
+                                 &density_gradient_squared_clamped}) {
+                if (static_cast<int>(buffer->size()) < number_of_grid_points)
+                    buffer->resize(number_of_grid_points);
             }
-        };
-        ensure(work_exchange_energies_, number_of_grid_points);
-        ensure(work_correlation_energies_, number_of_grid_points);
-        ensure(work_exchange_potentials_, number_of_grid_points);
-        ensure(work_correlation_potentials_, number_of_grid_points);
-        ensure(work_vsigma_exchange_, number_of_grid_points);
-        ensure(work_vsigma_correlation_, number_of_grid_points);
-        ensure(work_absolute_density_, number_of_grid_points);
-        ensure(work_density_gradient_squared_clamped_, number_of_grid_points);
+        }
+    };
+
+    [[nodiscard]] static WorkBuffers& work_buffers_of_calling_thread() {
+        static thread_local WorkBuffers buffers;
+        return buffers;
     }
 };
 

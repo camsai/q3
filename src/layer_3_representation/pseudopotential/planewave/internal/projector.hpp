@@ -48,13 +48,7 @@ inline void compute_kleinman_bylander_projectors(const Vector3D& k_crystal,
                                                  int number_of_plane_waves,
                                                  Complex* kleinman_bylander_projector_set) {
 
-    const Matrix3x3& reciprocal_lattice_vectors = crystal_structure.reciprocal_lattice_vectors();
-    Vector3D kpoint_cartesian;
-    for (int dimension = 0; dimension < 3; dimension++) {
-        kpoint_cartesian[dimension] = k_crystal.x * reciprocal_lattice_vectors[0][dimension] +
-                                      k_crystal.y * reciprocal_lattice_vectors[1][dimension] +
-                                      k_crystal.z * reciprocal_lattice_vectors[2][dimension];
-    }
+    const Vector3D kpoint_cartesian = crystal_structure.cartesian_kpoint(k_crystal);
 
     Real two_pi_over_lattice_parameter = crystal_structure.two_pi_over_lattice_parameter();
     Real cell_volume = crystal_structure.cell_volume();

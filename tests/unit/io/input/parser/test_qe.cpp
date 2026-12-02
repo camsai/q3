@@ -106,6 +106,43 @@ TEST_F(QEParserTest, ParsesKpointGridShifts) {
     EXPECT_EQ(parsed_data.kpoint_grid_shift_3, 1);
 }
 
+/// An NSCF deck's `K_POINTS automatic` is a grid it asked for, not the 1x1x1 default.
+TEST_F(QEParserTest, MarksAnAutomaticKpointGridAsSetByInput) {
+    EXPECT_TRUE(parsed_data.kpoint_grid_set_by_input);
+}
+
+/**
+ * Only an `automatic` card states a grid. A list or path card opens with its
+ * point count, and a deck marked as stating a grid on the strength of that row
+ * would run its non-self-consistent pass on a mesh made from the count -- a
+ * band path's six vertices as a 6x1x1 mesh, reduced by symmetry -- instead of
+ * being refused for want of its k-points.
+ */
+TEST(QEParserKpointsCard, OnlyAnAutomaticCardIsMarkedAsAGridSetByInput) {
+    struct Case {
+        const char* card;
+        bool states_a_grid;
+    };
+    const std::string deck_without_kpoints =
+        silicon_fcc_input.substr(0, silicon_fcc_input.find("K_POINTS"));
+    for (const Case& expected :
+         {Case{"K_POINTS automatic\n  4 4 4 0 0 0\n", true},
+          Case{"K_POINTS {automatic}\n  4 4 4 0 0 0\n", true},
+          Case{"K_POINTS (automatic)\n  4 4 4 0 0 0\n", true},
+          Case{"K_POINTS crystal_b\n6\n  0.0 0.0 0.0 30\n  0.5 0.0 0.5 1\n", false},
+          Case{"K_POINTS tpiba_b\n3\n  0.0 0.0 0.0 20\n  1.0 0.0 0.0 1\n", false},
+          Case{"K_POINTS crystal\n64\n  0.0 0.0 0.0 0.015625\n", false},
+          Case{"K_POINTS tpiba\n2\n  0.25 0.25 0.25 1.0\n  0.25 0.25 0.75 3.0\n", false},
+          Case{"K_POINTS\n2\n  0.25 0.25 0.25 1.0\n  0.25 0.25 0.75 3.0\n", false},
+          Case{"K_POINTS gamma\n", false},
+          Case{"K_POINTS {gamma}\n", false}}) {
+        const std::string path = write_temporary_input_file(deck_without_kpoints + expected.card);
+        const InputData data = QEInputParser().parse(path);
+        std::remove(path.c_str());
+        EXPECT_EQ(data.kpoint_grid_set_by_input, expected.states_a_grid) << expected.card;
+    }
+}
+
 TEST_F(QEParserTest, ParsesAtomicSpeciesSymbol) {
     ASSERT_EQ(parsed_data.species.size(), 1u);
     EXPECT_EQ(parsed_data.species[0].symbol, "Si");

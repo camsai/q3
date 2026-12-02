@@ -98,7 +98,7 @@ be converged deliberately for the system in front of you, which is what
 -   **Explicit Naming (No Abbreviations)**: Completely self-documenting code. Variable names are fully spelled out (e.g., `number_of_plane_waves` instead of `npw`, `pseudopotential_set` instead of `ppset`).
 -   **Pseudopotential Support**: Norm-Conserving (NC), Ultrasoft (US), and Projector Augmented-Wave (PAW) pseudopotentials, including spin polarization, forces and stress. UPF paths are validated against a LibXC-enabled Quantum ESPRESSO build.
 -   **pw.x-namelist compatible**: runs an unmodified Quantum ESPRESSO (pw.x) namelist input, refusing by name any key it cannot honour rather than ignoring it — walked through in [tutorial 06](docs/tutorials/06-existing-inputs.md).
--   **LibXC Integration**: All exchange-correlation via the standard LibXC library — named functionals (PZ, PBE, PBEsol, BLYP, revPBE, RPBE) plus arbitrary `libxc:X:C` combinations, addressed by LibXC id or by name.
+-   **LibXC Integration**: All exchange-correlation via the standard LibXC library — named functionals (PZ, PBE, PBEsol, BLYP, revPBE, RPBE, and the meta-GGAs r2SCAN, SCAN, TPSS) plus arbitrary `libxc:X:C` combinations, addressed by LibXC id or by name.
 -   **Symmetry-Aware**: Integrates with SPGlib for spacegroup detection and Monkhorst-Pack grid symmetry reduction.
 -   **Standardized Data Models**: Built on the ESSE (Exabyte Source of Schemas and Examples) data standard, outputting structured JSON results and writing Q3-native and Quantum ESPRESSO-compatible binary checkpoints.
 

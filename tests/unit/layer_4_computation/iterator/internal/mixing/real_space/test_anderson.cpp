@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "layer_4_computation/iterator/internal/mixing/real_space/anderson.hpp"
@@ -198,4 +199,43 @@ TEST(AndersonMixer, SingleElementDensityVectors) {
     // Linear: 10.0 + 0.5 * (20.0 - 10.0) = 15.0
     ASSERT_EQ(mixed.size(), 1u);
     EXPECT_NEAR(mixed[0], 15.0, 1e-12);
+}
+
+// ── Auxiliary vector mixed with the density ────────────────────────
+
+/**
+ * Anderson extrapolates each spin component on its own, so an auxiliary
+ * vector spanning them takes the plain linear step -- and the density is
+ * mixed exactly as without one.
+ */
+TEST(AndersonMixer, AuxiliaryVectorTakesTheLinearStep) {
+    AndersonMixer density_only(0.5, 8);
+    AndersonMixer with_auxiliary(0.5, 8);
+
+    std::vector<std::vector<Real>> input_density = {{1.0, 2.0, 3.0}};
+    for (int iteration = 0; iteration < 3; iteration++) {
+        std::vector<std::vector<Real>> output_density_only = {
+            {1.5 - 0.1 * iteration, 2.5, 2.0 + 0.2 * iteration}};
+        auto output_with_auxiliary = output_density_only;
+        density_only.mix(input_density, output_density_only, 1);
+
+        AuxiliaryMixingVector auxiliary;
+        auxiliary.input = {1.0, -1.0};
+        auxiliary.output = {2.0, 1.0};
+        auxiliary.metric_weight = 1.0;
+        with_auxiliary.mix(input_density, output_with_auxiliary, 1, auxiliary);
+
+        EXPECT_EQ(output_with_auxiliary, output_density_only);
+        EXPECT_NEAR(auxiliary.output[0], 1.5, 1e-14);
+        EXPECT_NEAR(auxiliary.output[1], 0.0, 1e-14);
+        input_density = output_density_only;
+    }
+}
+
+TEST(AndersonMixer, AuxiliaryVectorWithMismatchedSidesIsRefused) {
+    AndersonMixer mixer(0.5, 8);
+    std::vector<std::vector<Real>> input_density = {{1.0, 2.0}};
+    std::vector<std::vector<Real>> output_density = {{1.5, 2.5}};
+    AuxiliaryMixingVector auxiliary{{1.0, 2.0}, {1.0}, 0.0};
+    EXPECT_THROW(mixer.mix(input_density, output_density, 1, auxiliary), std::invalid_argument);
 }

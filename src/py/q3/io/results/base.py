@@ -121,6 +121,11 @@ class RecordsBlock(BaseModel):
         """ESSE's ``magnetization_absolute`` record, for a spin-polarized run."""
         return self.record("magnetization_absolute")
 
+    @property
+    def density_of_states(self):
+        """ESSE's ``density_of_states`` record, when the run's eigenvalues were broadened into one."""
+        return self.record("density_of_states")
+
 
 def eigenvalue_arrays(record):
     """``(eigenvalues, occupations, kpoint_weights)`` of an ``eigenvalues_at_kpoints`` record.

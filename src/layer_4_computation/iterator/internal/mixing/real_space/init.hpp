@@ -17,19 +17,27 @@ namespace q3 {
 /// Mixer operating on real-space charge density vectors.
 class RealSpaceMixer : public Mixer {
   public:
+    using Mixer::mix;
     using Mixer::Mixer;
 
     void initialize(const MixerEnvironment& environment) override {
         global_reduce_ = environment.global_reduce;
     }
 
+    /**
+     * Each spin component is extrapolated on its own, so there is no single set
+     * of coefficients to carry an auxiliary vector spanning them; it takes the
+     * plain linear step instead.
+     */
     void mix(const std::vector<std::vector<Real>>& input_density,
              std::vector<std::vector<Real>>& output_density,
-             int number_of_spin_components) override {
+             int number_of_spin_components,
+             AuxiliaryMixingVector& auxiliary) override {
         for (int spin_index = 0; spin_index < number_of_spin_components; ++spin_index) {
             output_density[spin_index] =
                 mix_one_component(input_density[spin_index], output_density[spin_index]);
         }
+        mix_auxiliary_linearly(auxiliary);
     }
 
     /**

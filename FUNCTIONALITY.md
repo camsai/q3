@@ -28,22 +28,26 @@ PAW backend validation remains planned (see [TODOs.md](TODOs.md) §1.1).
 
 ### 1.1 Crystal Structures & Symmetry
 
-| Feature                                                                                     | Status |
-| ------------------------------------------------------------------------------------------- | :----: |
-| All 14 Bravais lattice types (ibrav)                                                        |   ✅   |
-| Free / explicit lattice vectors (ibrav = 0)                                                 |   ✅   |
-| General-lattice input: YAML `type` + a/b/c/α/β/γ or `lattice.vectors`; QE `CELL_PARAMETERS` |   ✅   |
-| Symmetry detection (spglib)                                                                 |   ✅   |
-| Monkhorst-Pack k-grid + offsets                                                             |   ✅   |
-| IBZ reduction (spglib)                                                                      |   ✅   |
-| Density symmetrization over the full space group (supercell translations included)          |   ✅   |
-| Gamma-only                                                                                  |   ✅   |
+| Feature                                                                                                                      | Status |
+| ---------------------------------------------------------------------------------------------------------------------------- | :----: |
+| All 14 Bravais lattice types (ibrav)                                                                                         |   ✅   |
+| Free / explicit lattice vectors (ibrav = 0)                                                                                  |   ✅   |
+| General-lattice input: YAML `type` + a/b/c/α/β/γ or `lattice.vectors`; QE `CELL_PARAMETERS`                                  |   ✅   |
+| Symmetry detection (spglib)                                                                                                  |   ✅   |
+| Monkhorst-Pack k-grid + offsets                                                                                              |   ✅   |
+| IBZ reduction (spglib)                                                                                                       |   ✅   |
+| Density symmetrization over the full space group (supercell translations included; also on the half-sphere Γ representation) |   ✅   |
+| Gamma-only                                                                                                                   |   ✅   |
 
 Generated Monkhorst-Pack dimensions and 0/1 shifts survive both symmetry
 reduction implementations and k-point-pool distribution. Explicit k-point
 lists retain zero grid metadata, so downstream consumers can distinguish the
 two forms. A real shifted `4x4x4 -> 10` silicon reduction gates the BerkeleyGW
-WFN header's `kgrid` and `kshift` fields. `control.disable_symmetry` switches
+WFN header's `kgrid` and `kshift` fields. A non-self-consistent run given a
+grid (`method.scf.kgrid`, QE `K_POINTS automatic`) rather than an explicit
+`control.kpoints_list` is reduced the same way, so its usually much denser grid
+costs only its wedge; PDOS projections and the interpolation record, which need
+the full grid, refuse a reduced one. `control.disable_symmetry` switches
 all of it off — no mesh reduction and no symmetrization of the density, forces
 or stress, QE's `nosym` + `noinv` — so a shifted mesh then gives the raw-mesh
 energy rather than the symmetrized one.
@@ -85,15 +89,83 @@ PAW remains rejected at read time.
 ### 1.3 Exchange–Correlation & Spin
 
 All functionals use LibXC. Named functionals (`PZ`, `LDA`, `PBE`, `PBEsol`,
-`BLYP`, `revPBE`, `RPBE`) map to LibXC functional IDs in the factory; arbitrary
-LDA/GGA combinations may be selected via `libxc:X:C` or QE-style `XC-...`
-identifiers. Names are matched case-insensitively, and each half of a `libxc:`
+`BLYP`, `revPBE`, `RPBE`, and the meta-GGAs `r2SCAN`, `SCAN`, `TPSS`) map to LibXC
+functional IDs in the factory; arbitrary LDA/GGA combinations may be selected via
+`libxc:X:C` or QE-style `XC-...` identifiers, and any pair of LibXC meta-GGAs via
+`libxc:X:C`. Names are matched case-insensitively, and each half of a `libxc:`
 pair may be given as a LibXC id or as the name LibXC knows it by, so
 `libxc:117:130` and `libxc:gga_x_rpbe:gga_c_pbe` select the same functional.
 Every exchange and correlation component is classified during construction.
-Meta-GGA and hybrid families are refused before SCF with the identifier, detected
-family, and missing Q3 capability in the error; this also prevents BerkeleyGW
+Hybrids, a meta-GGA paired with a half of another family, and a meta-GGA of the
+density Laplacian are refused before SCF with the identifier, detected family, and
+missing Q3 capability in the error; this also prevents BerkeleyGW
 `vxc.dat` from representing a semilocal-only fragment under a nonlocal functional name.
+
+Those are the functionals core ships. The functional itself is an extension point:
+`XCFunctional` is defined by one method that reads fields from the cell and returns an
+energy with its derivatives, so a functional need not be evaluated point by point. A
+machine-learned one is a `MachineLearnedExchangeCorrelationFunctional` — a feature
+builder (which fields the model reads, and in what layout) plus a model loaded by a
+runtime — and a learned correction is added to a base functional with
+`SummedExchangeCorrelationFunctional`. A build-time add-on registers such a functional
+under its own `model.functional` name (§3.1, build-time add-ons). Core ships the interface, the whole-grid
+density feature builder and the registries, and no model of its own.
+
+Such a functional may read the **kinetic energy density** τ, as a meta-GGA does. With
+norm-conserving pseudopotentials the SCF rebuilds τ from the orbitals every iteration,
+applies the functional's derivative with respect to it in the Hamiltonian as
+`−½∇·(v_τ∇ψ)`, and removes `∫v_τ τ` from the band energy; a core charge from a nonlinear core
+correction is given its von Weizsäcker share of τ. The checkpoint carries τ and `v_τ`, so a
+non-self-consistent or band-structure run applies the same term the SCF converged with.
+The GPU binaries run such a functional too: the device applicator applies the term on the
+host, from the device's own (host-addressable) vectors, once its queued kernels finish.
+A functional organised around atoms, as an add-on may register, also pushes how its
+energy depends on the atoms' positions at a fixed density, and the forces carry that as
+their `exchange_correlation` contribution, listed only for such a functional. A functional
+that leaves a force term out, or has no strain derivative, says so, and the results record
+it under `runtime_log.incomplete` instead of reporting forces as complete or a stress at
+all.
+What is still missing is in [TODOs.md](TODOs.md) §1.2.
+
+The **LibXC meta-GGAs** run on that path: `LibXCMetaGGAExchangeCorrelationFunctional`
+hands ρ, ∇ρ and τ to LibXC and pushes all three derivatives, unpolarized or
+spin-polarized, so r2SCAN, SCAN and TPSS run self-consistently with norm-conserving
+pseudopotentials, serial, with one rank per k-point pool or on a GPU, followed by
+forces and non-self-consistent and band-structure passes. Against Quantum ESPRESSO 7.6
+built with the same LibXC 7.0.0, on two-atom silicon without a core correction
+(`Si.pz-vbc.UPF`, 48/192 Ry, Γ-centred 3×3×3 mesh), the total energies agree to 5e-9 Ry
+or better, every eigenvalue to 0.009 mRy and the band gaps to 0.003 mRy, for all three
+(`tests/validation/test_qe_meta_gga_comparison.py`); r2SCAN's forces on a displaced cell
+agree to 3e-7 Ry/bohr. pw.x is run without symmetry there: with symmetry its meta-GGA
+energy moves 1.7 mRy away from its own full-mesh value on that mesh, where Q3's
+symmetry-reduced run stays within 5e-9 Ry of both. With a nonlinear core correction
+the two codes part, because they give the core charge different kinetic energy
+densities: Q3 its von Weizsäcker share, pw.x none. On the ONCV dataset `Si.upf` they
+differ by 17 mRy (r2SCAN) and 20 mRy (SCAN), and with Q3's core share removed they agree
+to 1e-8 Ry. Which convention Q3 keeps, the core-correction force such a share needs, and
+the meta-GGA stress are in [TODOs.md](TODOs.md) §1.2.
+
+A model file is loaded by a **model runtime**, found by name, each behind its own opt-in
+build flag because each links a large library (§3.4):
+
+| Runtime       | Build flag                 | Gradients                                                                  |
+| ------------- | -------------------------- | -------------------------------------------------------------------------- |
+| `torchscript` | `-DQ3_WITH_TORCHSCRIPT=ON` | libtorch differentiates the module at run time; it returns only the energy |
+| `onnx`        | `-DQ3_WITH_ONNXRUNTIME=ON` | exported in the graph: outputs `energy` and `<feature>_gradient`           |
+
+Both sit behind the same two abstractions, so a third format is one class: a runtime
+that differentiates implements `MachineLearnedEnergyModel`; one that only evaluates a
+graph implements `MachineLearnedTensorProgram` (named tensors in, named tensors out) and
+gets the rest from `GradientExportedEnergyModel`. Models are double precision end to end,
+and a model that returns single precision is refused. The same LDA-exchange model,
+exported from PyTorch to both formats, reproduces the closed-form energy and potential to
+1e-13 through each runtime, and a full SCF with it agrees with the same exchange written
+in C++ to 1e-9 Ry. The path without any runtime is exercised by analytic stand-in models
+in the unit tests and by a full SCF with a non-local correction in the integration tests.
+
+A functional of this kind runs
+with norm-conserving pseudopotentials and one MPI rank per k-point pool; what it does
+not yet support is listed in [TODOs.md](TODOs.md) §1.2.
 
 An input that names no functional runs the one its pseudopotentials were
 generated with, as pw.x does without `input_dft`, whether the deck is Q3 YAML or
@@ -326,7 +398,11 @@ Gaunt table it would be built from cannot be formed exactly — see
 
 Both diagonalizers handle the generalized eigenvalue problem for US (S-matrix via
 `OverlapOperator`). Mixing parameters: `mixing_beta` (default 0.7), `mixing_ndim`
-(default 8); for US, mixing acts on total ρ (smooth + augmentation). Broyden's G-space
+(default 8); for US, mixing acts on total ρ (smooth + augmentation). For PAW the
+on-site occupations ρ_ij are part of the mixed state: Broyden extrapolates them from
+the same history as the density, with ‖Δρ_ij‖² weighted 0.01 in its residual norm, the
+one-centre energy carries its own first-order SCF correction, and each iteration line
+prints the occupancy residual the exit condition asks for beside `dr2`. Broyden's G-space
 metric dot products and gamma-correction updates are BLAS-accelerated (metric weights
 precomputed once per history entry rather than per pairwise access; ZAXPY for the
 correction/mixing steps).
@@ -769,15 +845,15 @@ the norm-conserving cases above ([TODOs.md](TODOs.md) §1.3).
 
 **Shared memory**
 
-| Feature                            | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------------------------------- | :----: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OpenMP threading                   |   ✅   | Threaded across bands in the Davidson H\|ψ⟩ loop and in density accumulation, and across grid slices in the XC functional; the sphere/grid scatter and gather run inside the band-parallel region. Team sizes come from `layer_0_core/execution/threading.hpp`, which returns one thread for a loop too short to pay for a team, so `OMP_NUM_THREADS=1` forks nothing and matches a build without OpenMP bit for bit |
-| FFTW3 with OpenMP threads          |   🟡   | `fftw_plan_with_nthreads`, now used only where band-level threading is not available. With more than one thread the serial grid plans single-threaded transforms and gives each thread its own scratch, so threads go to whole transforms rather than inside one                                                                                                                                                     |
-| Wavefunction-specific FFT grid     |   ✅   | Smooth grid (2×ecutwfc) vs dense density grid; QE-format input, and YAML with `control.use_exact_wavefunction_grid`, get the exact 4×ecutwfc grid pw.x builds                                                                                                                                                                                                                                                        |
-| ZGEMM-batched KB projectors        |   ✅   | Level-3 GEMM across all bands (serial + GPU)                                                                                                                                                                                                                                                                                                                                                                         |
-| Kerker residual preconditioning    |   ✅   | Auto-enabled for smeared/metallic systems                                                                                                                                                                                                                                                                                                                                                                            |
-| Supercell density symmetrization   |   ✅   | The space-group average is taken as a mask over the pure translations followed by one operation per rotation -- the same projector at 1/(number of translations) of the cost and map memory; a 64-atom diamond cell averages over 48 representatives instead of 1536 operations                                                                                                                                      |
-| Local Thomas-Fermi preconditioning |   🟡   | `mixing.preconditioning: local-tf`; screening built from the local density, solved by conjugate gradients. Unit-tested (reduces to Kerker for a uniform density); the convergence gain on inhomogeneous cells is not yet measured                                                                                                                                                                                    |
+| Feature                            | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------- | :----: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenMP threading                   |   ✅   | Threaded across bands in the Davidson H\|ψ⟩ loop and in density accumulation, across grid slices in the XC functional, and across atoms in the PAW one-center terms; the sphere/grid scatter and gather run inside the band-parallel region. Team sizes come from `layer_0_core/execution/threading.hpp`, which returns one thread for a loop too short to pay for a team, so `OMP_NUM_THREADS=1` forks nothing and matches a build without OpenMP bit for bit |
+| FFTW3 with OpenMP threads          |   🟡   | `fftw_plan_with_nthreads`, now used only where band-level threading is not available. With more than one thread the serial grid plans single-threaded transforms and gives each thread its own scratch, so threads go to whole transforms rather than inside one                                                                                                                                                                                               |
+| Wavefunction-specific FFT grid     |   ✅   | Smooth grid (2×ecutwfc) vs dense density grid; QE-format input, and YAML with `control.use_exact_wavefunction_grid`, get the exact 4×ecutwfc grid pw.x builds                                                                                                                                                                                                                                                                                                  |
+| ZGEMM-batched KB projectors        |   ✅   | Level-3 GEMM across all bands (serial + GPU)                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Kerker residual preconditioning    |   ✅   | Auto-enabled for smeared/metallic systems                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Supercell density symmetrization   |   ✅   | The space-group average is taken as a mask over the pure translations followed by one operation per rotation -- the same projector at 1/(number of translations) of the cost and map memory; a 64-atom diamond cell averages over 48 representatives instead of 1536 operations                                                                                                                                                                                |
+| Local Thomas-Fermi preconditioning |   🟡   | `mixing.preconditioning: local-tf`; screening built from the local density, solved by conjugate gradients. Unit-tested (reduces to Kerker for a uniform density); the convergence gain on inhomogeneous cells is not yet measured                                                                                                                                                                                                                              |
 
 **MPI (distributed memory)**
 
@@ -792,6 +868,7 @@ the norm-conserving cases above ([TODOs.md](TODOs.md) §1.3).
 | Davidson basis size                          |   ✅   | `method.scf.davidson.basis_expansion_factor` (default 2, minimum 2; 4 for a non-self-consistent run unless set) sizes the working basis                                                                                                                                                                                                               |
 | Fermi bisection without per-step collectives |   ✅   | Eigenvalue table gathered once per call and bisected locally in global k-point order, so E_F is bit-identical across pool topologies for identical eigenvalues                                                                                                                                                                                        |
 | Density work split within a pool             |   ✅   | Where ranks share a pool, the mixer, the Hartree and gradient-correction intermediates, the density residual, Ewald, the local potential, the core charge, the starting density and the force G-sums each take the G-vectors on the rank's own sticks and complete their sums with one reduction, instead of repeating the whole sphere on every rank |
+| PAW one-center terms divided over ranks      |   ✅   | Each rank computes the one-center energy and D correction of its share of the atoms, dealt round-robin over every rank of the run whatever the pools, and one sum over ranks completes the per-atom records; totals are then added in atom order, so for given occupancies they are bit-identical for any rank and thread count                       |
 | Wavefunction-only stick transforms           |   ✅   | Band transforms (H\|ψ⟩, \|ψ\|², the starting-guess rotation) move and transform only the sticks a wavefunction can reach, about a fifth of a grid sized for the density; density transforms still use every stick                                                                                                                                     |
 | ScaLAPACK subspace diagonalizer              |   🟡   | Used when `band_size > 1`; redundant-serial fallback otherwise                                                                                                                                                                                                                                                                                        |
 
@@ -917,7 +994,9 @@ A scheduled head-to-head against Quantum ESPRESSO is not part of this — see
 
 **Build-time add-ons** plug into core through registries — input formats, each with
 the companion outputs it writes after a run it parsed; pseudopotential formats; PAW
-one-center conventions; and volumetric formats — so core names none of them.
+one-center conventions; volumetric formats; exchange-correlation functionals; and the
+model runtimes a machine-learned functional loads its model with (§1.3) — so core names
+none of them.
 `q3 --version` prints a second `add-ons:` line naming each one compiled in, and every
 `results.json` lists them in `provenance.generator.addons`, empty for a build without
 any ([io_reference.md](docs/io_reference.md) §3 and §4.1,
@@ -1003,7 +1082,11 @@ tests build without any GPL library (MPI and GPU builds still require the FFTW
 backend; CMake refuses the combination); LibXC is used from the system when it is from a tested series (5.2 or
 7.0), else 7.0.0 is built from source; the core third-party libraries are fetched
 via CMake FetchContent; parallel/GPU dependencies come from the system toolchain
-and are required only for their respective opt-in targets.
+and are required only for their respective opt-in targets. The model runtimes for
+machine-learned functionals are opt-in the same way: `Q3_WITH_TORCHSCRIPT` needs
+libtorch (`Torch_DIR`), `Q3_WITH_ONNXRUNTIME` needs ONNX Runtime (`ONNXRUNTIME_ROOT`),
+both are linked only into a small static library, and configuring refuses a libtorch
+that bundles its own OpenMP runtime next to Q3's (two in one process abort at run time).
 
 | Library                         | Purpose            | Provided via                 |
 | ------------------------------- | ------------------ | ---------------------------- |

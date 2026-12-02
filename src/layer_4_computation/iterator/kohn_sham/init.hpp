@@ -372,6 +372,7 @@ class KohnShamSCFIterator : public SCFIterator {
         construct_density_from_states();
         auto timer_density_end = std::chrono::high_resolution_clock::now();
         symmetrize_density();
+        orbitals_changed();
         auto timer_symm_end = std::chrono::high_resolution_clock::now();
 
         /**
@@ -433,6 +434,7 @@ class KohnShamSCFIterator : public SCFIterator {
                 // Recompute density/energy with the improved wavefunctions
                 construct_density_from_states();
                 symmetrize_density();
+                orbitals_changed();
                 energies_mutable().double_counting_correction =
                     compute_double_counting_correction();
                 compute_energy_components();
@@ -563,14 +565,24 @@ class KohnShamSCFIterator : public SCFIterator {
         total_energy_previous_ = energies().total();
     }
 
+    /**
+     * Text appended to the per-iteration line after dr2, for an iterator whose
+     * exit asks more than the density residual: each further residual it
+     * gates on, labelled. Empty when dr2 is the whole condition.
+     */
+    [[nodiscard]] virtual std::string additional_residual_report() const {
+        return "";
+    }
+
     /// Single source of truth for the per-iteration energy/convergence log line.
     void log_iteration_energy(Real delta_energy) {
         log::info(
-            "     iteration # {:3d}     Etot = {:14.9f} Ry   delta(E) = {:.2e}   dr2 = {:.2e}",
+            "     iteration # {:3d}     Etot = {:14.9f} Ry   delta(E) = {:.2e}   dr2 = {:.2e}{}",
             iteration_,
             energies().total(),
             delta_energy,
-            density_residual_);
+            density_residual_,
+            additional_residual_report());
         /**
          * Recorded here rather than at the call sites so the history and the
          * printed line can never disagree — a per-iteration output that says
@@ -619,6 +631,13 @@ class KohnShamSCFIterator : public SCFIterator {
     virtual void update_occupations() = 0;
     virtual void construct_density_from_states() = 0;
     virtual void symmetrize_density() = 0;
+    /**
+     * The orbitals were just solved for and their density built and symmetrized:
+     * the step at which anything made from the orbitals themselves, beside the
+     * density (the kinetic energy density), is brought up to date. Nothing by
+     * default.
+     */
+    virtual void orbitals_changed() {}
     virtual Real compute_density_residual(
         const std::vector<std::vector<Real>>& input_density_for_mixing) const = 0;
     virtual void mix_density(const std::vector<std::vector<Real>>& input_density_for_mixing) = 0;

@@ -34,17 +34,22 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "layer_0_core/execution/init.hpp"
+#include "layer_0_core/execution/serial.hpp"
+#include "layer_0_core/execution/threading.hpp"
 #include "layer_0_core/logging/init.hpp"
 #include "layer_0_core/types/init.hpp"
 #include "layer_0_core/types/matrix.hpp"
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/pseudopotential/paw/init.hpp"
 #include "layer_3_representation/pseudopotential/set.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/paw/one_center/angular_grid.hpp"
 #include "layer_4_computation/paw/one_center/convention/factory.hpp"
 #include "layer_4_computation/paw/one_center/d_matrix.hpp"
@@ -113,7 +118,7 @@ class PawOneCenterTerms {
      */
     void build(const Crystal& crystal_structure,
                const PseudopotentialSet& pseudopotential_set,
-               const XCFunctional& functional,
+               const PointwiseExchangeCorrelation& functional,
                int angular_order = 0) {
         functional_ = &functional;
         int number_of_species = pseudopotential_set.size();
@@ -231,108 +236,235 @@ class PawOneCenterTerms {
                    const std::vector<const Matrix<Real>*>& projector_overlap_coefficients_by_spin,
                    int row_capacity) {
         int number_of_spins = static_cast<int>(projector_overlap_coefficients_by_spin.size());
-        energy_ = 0.0;
-        branch_totals_ = BranchTotals{};
+        if (number_of_spins > 2)
+            throw std::runtime_error("PAW one-center terms support at most two spin channels; " +
+                                     std::to_string(number_of_spins) + " were given");
         int number_of_atoms = crystal_structure.number_of_atoms();
-        d_correction_by_spin_.assign(number_of_spins,
-                                     std::vector<std::vector<Real>>(number_of_atoms));
 
+        /**
+         * The row stride is this **atom's own** channel count, not the
+         * maximum over species.
+         *
+         * Rows are *allocated* max_channels² wide so a mixed cell's array
+         * is rectangular, but the accumulation writes at
+         * `i * channels(atom) + j` — and `add_augmentation_charges` reads it back
+         * the same way. Using the allocated width here instead would shear
+         * every row belonging to a species narrower than the widest one:
+         * the one-center energy and D come out wrong for a mixed-species
+         * PAW cell (SiC, NiO, any oxide) and the run still converges.
+         *
+         * Checked for every atom before any is computed, so that the refusal
+         * is raised by every process alike and outside the threaded loop.
+         */
         for (int atom_index = 0; atom_index < number_of_atoms; atom_index++) {
-            int species_index = crystal_structure.species_type_index(atom_index);
-            const auto& context = contexts_[species_index];
-            if (context.pseudopotential == nullptr)
-                continue;
-
-            int number_of_channels = context.number_of_channels();
-            /**
-             * The row stride is this **atom's own** channel count, not the
-             * maximum over species.
-             *
-             * Rows are *allocated* max_channels² wide so a mixed cell's array
-             * is rectangular, but the accumulation writes at
-             * `i * channels(atom) + j` — and `add_augmentation_charges` reads it back
-             * the same way. Using the allocated width here instead would shear
-             * every row belonging to a species narrower than the widest one:
-             * the one-center energy and D come out wrong for a mixed-species
-             * PAW cell (SiC, NiO, any oxide) and the run still converges.
-             */
-            if (number_of_channels > row_capacity)
+            const auto& context = contexts_[crystal_structure.species_type_index(atom_index)];
+            if (context.pseudopotential != nullptr && context.number_of_channels() > row_capacity)
                 throw std::runtime_error("PAW one-center channel count exceeds the allocated "
                                          "projector overlap row width");
+        }
 
-            auto occupancies = OnSiteOccupancies::zeros(number_of_channels, number_of_spins);
-            for (int spin = 0; spin < number_of_spins; spin++) {
-                const auto& coefficients_for_spin = *projector_overlap_coefficients_by_spin[spin];
-                for (int first = 0; first < number_of_channels; first++)
-                    for (int second = 0; second < number_of_channels; second++)
-                        occupancies.at(spin, first, second) =
-                            coefficients_for_spin[atom_index][first * number_of_channels + second];
+        /**
+         * One fixed-width record per atom, zero until the atom is computed.
+         *
+         * The occupancies are identical on every process -- the plane-wave
+         * side has already reduced them -- so the atoms are dealt out: each
+         * process computes the ones that fall to it and the records are then
+         * summed over processes, which fills every slot from the one process
+         * that wrote it. Energies are *not* summed that way. They are read
+         * back out of the completed records and added up in atom order, the
+         * same order and the same operands on every process and for every
+         * process and thread count, so the totals do not depend on either.
+         */
+        AtomRecordLayout layout{number_of_spins, row_capacity};
+        std::vector<Real> records(
+            static_cast<size_t>(number_of_atoms) * static_cast<size_t>(layout.record_size()), 0.0);
+
+        std::vector<int> local_atoms;
+        int number_of_processes = execution_policy_->number_of_processes();
+        int process_index = execution_policy_->process_index();
+        for (int atom_index = 0; atom_index < number_of_atoms; atom_index++) {
+            const auto& context = contexts_[crystal_structure.species_type_index(atom_index)];
+            if (context.pseudopotential != nullptr &&
+                atom_index % number_of_processes == process_index)
+                local_atoms.push_back(atom_index);
+        }
+
+        /**
+         * Atoms are independent and each writes only its own record, so the
+         * loop threads without a reduction. An exception must not leave a
+         * parallel region; the first one is carried out and rethrown.
+         */
+        int number_of_local_atoms = static_cast<int>(local_atoms.size());
+        int atom_threads = execution::threading::thread_count_for(number_of_local_atoms, 1);
+        std::exception_ptr first_failure;
+#pragma omp parallel for schedule(dynamic) num_threads(atom_threads) if (atom_threads > 1)
+        for (int local_index = 0; local_index < number_of_local_atoms; local_index++) {
+            int atom_index = local_atoms[static_cast<size_t>(local_index)];
+            try {
+                compute_atom_record(contexts_[crystal_structure.species_type_index(atom_index)],
+                                    projector_overlap_coefficients_by_spin,
+                                    atom_index,
+                                    layout,
+                                    records.data() + static_cast<size_t>(atom_index) *
+                                                         static_cast<size_t>(layout.record_size()));
+            } catch (...) {
+#pragma omp critical(q3_paw_one_center_atom_failure)
+                if (!first_failure)
+                    first_failure = std::current_exception();
             }
+        }
+        if (first_failure)
+            std::rethrow_exception(first_failure);
 
-            const auto& paw = *context.pseudopotential;
-            if (number_of_spins == 1) {
-                auto densities = build_one_center_densities(
-                    paw, context.expansion, occupancies, context.gaunt, 0);
-                auto energy = compute_one_center_energy_either_mode(
-                    paw,
-                    densities,
-                    context.angular_grid,
-                    context.harmonics,
-                    *functional_,
-                    context.gradient_corrected ? &context.harmonic_gradients : nullptr,
-                    context.convention->options());
-                accumulate_atom(context, paw, occupancies, energy, atom_index, 0);
+        execution_policy_->sum_over_all_processes(records.data(), static_cast<int>(records.size()));
+
+        energy_ = 0.0;
+        branch_totals_ = BranchTotals{};
+        d_correction_by_spin_.assign(number_of_spins,
+                                     std::vector<std::vector<Real>>(number_of_atoms));
+        for (int atom_index = 0; atom_index < number_of_atoms; atom_index++) {
+            const auto& context = contexts_[crystal_structure.species_type_index(atom_index)];
+            if (context.pseudopotential == nullptr)
                 continue;
+            const Real* record = records.data() + static_cast<size_t>(atom_index) *
+                                                      static_cast<size_t>(layout.record_size());
+            int matrix_size = context.number_of_channels() * context.number_of_channels();
+            for (int spin = 0; spin < number_of_spins; spin++) {
+                const Real* spin_block = record + layout.spin_block_offset(spin);
+                energy_ += spin_block[AtomRecordLayout::energy_slot];
+                if (spin == 0)
+                    energy_ += record[layout.energy_correction_offset()];
+                branch_totals_.all_electron_hartree +=
+                    spin_block[AtomRecordLayout::all_electron_hartree_slot];
+                branch_totals_.pseudo_hartree += spin_block[AtomRecordLayout::pseudo_hartree_slot];
+                branch_totals_.all_electron_xc +=
+                    spin_block[AtomRecordLayout::all_electron_xc_slot];
+                branch_totals_.pseudo_xc += spin_block[AtomRecordLayout::pseudo_xc_slot];
+                const Real* d_matrix = spin_block + AtomRecordLayout::d_matrix_slot;
+                d_correction_by_spin_[spin][atom_index].assign(d_matrix, d_matrix + matrix_size);
             }
+        }
+    }
 
-            if (number_of_spins > 2)
-                throw std::runtime_error(
-                    "PAW one-center terms support at most two spin channels; " +
-                    std::to_string(number_of_spins) + " were given");
+    /**
+     * Deal the atoms out over the processes of `execution_policy`, which must
+     * outlive this object.
+     *
+     * Without this call the terms run on the single-process policy and compute
+     * every atom here. `update()` becomes collective once a multi-process
+     * policy is given: every process of the run has to make the call.
+     */
+    void distribute_atoms_over(const execution::ExecutionPolicy& execution_policy) {
+        execution_policy_ = &execution_policy;
+    }
 
+  private:
+    /**
+     * Where one atom's results sit in its record: per spin channel the energy
+     * E¹ − Ẽ¹, the four branch energies and the D correction, and after the
+     * spin blocks the convention's energy correction.
+     *
+     * The D block is as wide as the widest species so that records have one
+     * size; a narrower atom uses the front of it, at its own stride.
+     */
+    struct AtomRecordLayout {
+        int number_of_spins;
+        int row_capacity;
+
+        static constexpr int energy_slot = 0;
+        static constexpr int all_electron_hartree_slot = 1;
+        static constexpr int pseudo_hartree_slot = 2;
+        static constexpr int all_electron_xc_slot = 3;
+        static constexpr int pseudo_xc_slot = 4;
+        static constexpr int d_matrix_slot = 5;
+
+        [[nodiscard]] int spin_block_size() const {
+            return d_matrix_slot + row_capacity * row_capacity;
+        }
+        [[nodiscard]] int spin_block_offset(int spin) const {
+            return spin * spin_block_size();
+        }
+        [[nodiscard]] int energy_correction_offset() const {
+            return number_of_spins * spin_block_size();
+        }
+        [[nodiscard]] int record_size() const {
+            return energy_correction_offset() + 1;
+        }
+    };
+
+    /**
+     * One atom's energies and D corrections, written into its record.
+     *
+     * Reads shared tables and writes nothing but `record`, which is what lets
+     * atoms run on separate threads. The convention's energy correction and D
+     * correction are applied per channel because the convention linearizes per
+     * channel too: each channel's D is referenced against the same atomic
+     * state, and the energy correction is a function of the occupancies.
+     */
+    void compute_atom_record(
+        const SpeciesOneCenterContext& context,
+        const std::vector<const Matrix<Real>*>& projector_overlap_coefficients_by_spin,
+        int atom_index,
+        const AtomRecordLayout& layout,
+        Real* record) const {
+        int number_of_spins = layout.number_of_spins;
+        int number_of_channels = context.number_of_channels();
+        auto occupancies = OnSiteOccupancies::zeros(number_of_channels, number_of_spins);
+        for (int spin = 0; spin < number_of_spins; spin++) {
+            const auto& coefficients_for_spin = *projector_overlap_coefficients_by_spin[spin];
+            for (int first = 0; first < number_of_channels; first++)
+                for (int second = 0; second < number_of_channels; second++)
+                    occupancies.at(spin, first, second) =
+                        coefficients_for_spin[atom_index][first * number_of_channels + second];
+        }
+
+        const auto& paw = *context.pseudopotential;
+        const auto* harmonic_gradients =
+            context.gradient_corrected ? &context.harmonic_gradients : nullptr;
+        std::vector<OneCenterEnergy> energies;
+        if (number_of_spins == 1) {
+            auto densities =
+                build_one_center_densities(paw, context.expansion, occupancies, context.gaunt, 0);
+            energies.push_back(
+                compute_one_center_energy_either_mode(paw,
+                                                      densities,
+                                                      context.angular_grid,
+                                                      context.harmonics,
+                                                      *functional_,
+                                                      harmonic_gradients,
+                                                      context.convention->options()));
+        } else {
             std::vector<OneCenterDensities> densities_by_spin;
             densities_by_spin.reserve(number_of_spins);
             for (int spin = 0; spin < number_of_spins; spin++)
                 densities_by_spin.push_back(build_one_center_densities(
                     paw, context.expansion, occupancies, context.gaunt, spin));
-            auto energies = compute_one_center_energy_spin(
-                paw,
-                densities_by_spin,
-                context.angular_grid,
-                context.harmonics,
-                *functional_,
-                context.gradient_corrected ? &context.harmonic_gradients : nullptr,
-                context.convention->options());
-            for (int spin = 0; spin < number_of_spins; spin++)
-                accumulate_atom(context, paw, occupancies, energies[spin], atom_index, spin);
+            energies = compute_one_center_energy_spin(paw,
+                                                      densities_by_spin,
+                                                      context.angular_grid,
+                                                      context.harmonics,
+                                                      *functional_,
+                                                      harmonic_gradients,
+                                                      context.convention->options());
         }
-    }
 
-  private:
-    /**
-     * Fold one atom's (one channel's) result into the running totals.
-     *
-     * The convention's energy correction and D correction are applied per
-     * channel because the convention linearizes per channel too: each channel's
-     * D is referenced against the same atomic state, and the energy correction
-     * is a function of that channel's occupancies.
-     */
-    void accumulate_atom(const SpeciesOneCenterContext& context,
-                         const PawPseudopotential& paw,
-                         const OnSiteOccupancies& occupancies,
-                         const OneCenterEnergy& energy,
-                         int atom_index,
-                         int spin) {
-        energy_ += energy.total();
-        if (spin == 0)
-            energy_ += context.convention->energy_correction(occupancies);
-        branch_totals_.all_electron_hartree += energy.all_electron.hartree_energy;
-        branch_totals_.pseudo_hartree += energy.pseudo.hartree_energy;
-        branch_totals_.all_electron_xc += energy.all_electron.xc_energy;
-        branch_totals_.pseudo_xc += energy.pseudo.xc_energy;
-        d_correction_by_spin_[spin][atom_index] =
-            compute_one_center_d_matrix(paw, context.expansion, context.gaunt, energy);
-        context.convention->correct_d_matrix(d_correction_by_spin_[spin][atom_index]);
+        for (int spin = 0; spin < number_of_spins; spin++) {
+            const auto& energy = energies[static_cast<size_t>(spin)];
+            Real* spin_block = record + layout.spin_block_offset(spin);
+            spin_block[AtomRecordLayout::energy_slot] = energy.total();
+            spin_block[AtomRecordLayout::all_electron_hartree_slot] =
+                energy.all_electron.hartree_energy;
+            spin_block[AtomRecordLayout::pseudo_hartree_slot] = energy.pseudo.hartree_energy;
+            spin_block[AtomRecordLayout::all_electron_xc_slot] = energy.all_electron.xc_energy;
+            spin_block[AtomRecordLayout::pseudo_xc_slot] = energy.pseudo.xc_energy;
+            auto d_matrix =
+                compute_one_center_d_matrix(paw, context.expansion, context.gaunt, energy);
+            context.convention->correct_d_matrix(d_matrix);
+            std::copy(
+                d_matrix.begin(), d_matrix.end(), spin_block + AtomRecordLayout::d_matrix_slot);
+        }
+        record[layout.energy_correction_offset()] =
+            context.convention->energy_correction(occupancies);
     }
 
   public:
@@ -391,9 +523,17 @@ class PawOneCenterTerms {
     std::vector<SpeciesOneCenterContext> contexts_;
     /// [spin][atom] — one entry for an unpolarized run, two for a polarized one.
     std::vector<std::vector<std::vector<Real>>> d_correction_by_spin_;
-    const XCFunctional* functional_{nullptr};
+    const PointwiseExchangeCorrelation* functional_{nullptr};
     Real energy_{0.0};
     BranchTotals branch_totals_;
+
+    /// The policy used until `distribute_atoms_over` names another: one process, every atom.
+    [[nodiscard]] static const execution::ExecutionPolicy& single_process_execution_policy() {
+        static const execution::SerialExecutionPolicy policy;
+        return policy;
+    }
+
+    const execution::ExecutionPolicy* execution_policy_{&single_process_execution_policy()};
 };
 
 } // namespace paw_one_center

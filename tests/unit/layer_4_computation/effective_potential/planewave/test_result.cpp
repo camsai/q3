@@ -11,4 +11,5 @@ TEST(EffectivePotentialResult, DefaultConstructionYieldsZeroEnergies) {
     EXPECT_DOUBLE_EQ(result.hartree_energy, 0.0);
     EXPECT_DOUBLE_EQ(result.exchange_correlation_energy, 0.0);
     EXPECT_DOUBLE_EQ(result.exchange_correlation_potential_energy, 0.0);
+    EXPECT_FALSE(result.exchange_correlation_position_derivative.has_value());
 }

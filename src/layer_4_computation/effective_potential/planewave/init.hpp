@@ -10,9 +10,10 @@
  * energy terms. It holds no mutable state; the SCF iterator owns the result and
  * copies it into its own members/energies.
  *
- * The exchange-correlation density is constructed by the virtual method
- * build_exchange_correlation_density(), which subclasses override to include
- * additional contributions (e.g., NLCC core charge from pseudopotentials).
+ * The density exchange-correlation acts on is built by the virtual method
+ * build_exchange_correlation_density(): the valence density here, and in the
+ * norm-conserving subclass the valence density plus any core charge its
+ * pseudopotentials carry (see create_planewave_exchange_correlation_density()).
  */
 
 #include <cmath>
@@ -27,8 +28,10 @@
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
-#include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/factory.hpp"
-#include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/kinetic_energy_density/init.hpp"
+#include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/init.hpp"
+#include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/valence.hpp"
+#include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_evaluation.hpp"
 #include "layer_4_computation/effective_potential/planewave/result.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/execution/init.hpp"
 
@@ -44,19 +47,21 @@ class PlanewaveEffectivePotentialCalculator {
         : planewave_basis_(planewave_basis)
         , crystal_structure_(crystal_structure)
         , exchange_correlation_(exchange_correlation)
-        , execution_policy_(execution_policy)
-        , exchange_correlation_potential_calculator_(
-              create_exchange_correlation_potential_calculator(
-                  planewave_basis, crystal_structure, exchange_correlation)) {}
+        , execution_policy_(execution_policy) {}
 
     virtual ~PlanewaveEffectivePotentialCalculator() = default;
 
-    EffectivePotentialResult compute(const std::vector<std::vector<Real>>& charge_density_real,
-                                     int number_of_spin_components,
-                                     const std::vector<Complex>& local_ionic_potential_g) const {
+    /**
+     * `kinetic_energy_density` supplies τ to a functional that reads it and takes
+     * the ∂e/∂τ it returns, or refuses both; what the caller passes decides.
+     */
+    EffectivePotentialResult
+    compute(const std::vector<std::vector<Real>>& charge_density_real,
+            int number_of_spin_components,
+            const std::vector<Complex>& local_ionic_potential_g,
+            ExchangeCorrelationEvaluationKineticEnergyDensity& kinetic_energy_density) const {
         EffectivePotentialResult output;
         StageTimer stage_timer("potential.total");
-        int total_grid_points = planewave_basis_.fft_rho().total_grid_points();
         int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
 
         std::vector<Real> total_charge_density_real(local_grid_points, 0.0);
@@ -75,33 +80,32 @@ class PlanewaveEffectivePotentialCalculator {
             hartree_potential_real = compute_hartree_potential(output, hartree_potential_g);
         }
 
-        std::vector<std::vector<Real>> exchange_correlation_density;
-        std::vector<std::vector<Complex>> exchange_correlation_density_g;
         std::optional<StageTimer> density_timer(std::in_place,
                                                 "potential.exchange_correlation_density");
-        build_exchange_correlation_density(charge_density_real,
-                                           number_of_spin_components,
-                                           exchange_correlation_density,
-                                           exchange_correlation_density_g);
+        const std::unique_ptr<PlanewaveExchangeCorrelationDensity> exchange_correlation_density =
+            build_exchange_correlation_density(charge_density_real, number_of_spin_components);
 
         density_timer.reset();
         std::optional<StageTimer> evaluation_timer(std::in_place, "potential.exchange_correlation");
+        /**
+         * The functional evaluates itself: it pulls the fields it depends on from the
+         * evaluation and pushes its derivatives back, or -- a point-by-point one --
+         * hands the evaluation its kernel. Nothing here asks which kind it is.
+         */
         std::vector<std::vector<Real>> exchange_correlation_potential_by_spin(
-            number_of_spin_components, std::vector<Real>(local_grid_points));
-        if (number_of_spin_components == 1) {
-            compute_xc_potential_unpolarized(exchange_correlation_density,
-                                             exchange_correlation_density_g,
-                                             charge_density_real,
-                                             exchange_correlation_potential_by_spin[0],
-                                             output);
-        } else {
-            compute_xc_potential_spin_polarized(exchange_correlation_density,
-                                                exchange_correlation_density_g,
-                                                charge_density_real,
-                                                exchange_correlation_potential_by_spin[0],
-                                                exchange_correlation_potential_by_spin[1],
-                                                output);
-        }
+            number_of_spin_components, std::vector<Real>(local_grid_points, 0.0));
+        PlanewaveExchangeCorrelationEvaluation exchange_correlation_evaluation(
+            planewave_basis_,
+            crystal_structure_,
+            *exchange_correlation_density,
+            exchange_correlation_potential_by_spin,
+            kinetic_energy_density);
+        output.exchange_correlation_energy =
+            exchange_correlation_.evaluate(exchange_correlation_evaluation);
+        output.exchange_correlation_potential_energy =
+            exchange_correlation_evaluation.exchange_correlation_potential_energy();
+        output.exchange_correlation_position_derivative =
+            exchange_correlation_evaluation.position_derivative();
 
         /**
          * Reduce XC energy and XC potential energy within this pool.
@@ -123,46 +127,58 @@ class PlanewaveEffectivePotentialCalculator {
         return output;
     }
 
+    /**
+     * The exchange-correlation energy of `functional` on this density, in
+     * Rydberg, evaluated once and not fed back into the potential.
+     *
+     * For evaluating one functional on the density and orbitals another
+     * functional converged, without a self-consistent cycle of its own. The
+     * density it sees is built exactly as in compute(), core charge included;
+     * `kinetic_energy_density` supplies τ and receives whatever ∂e/∂τ the
+     * functional returns. The potential the functional pushes is discarded.
+     */
+    [[nodiscard]] Real evaluate_exchange_correlation_energy(
+        const XCFunctional& functional,
+        const std::vector<std::vector<Real>>& charge_density_real,
+        int number_of_spin_components,
+        ExchangeCorrelationEvaluationKineticEnergyDensity& kinetic_energy_density) const {
+        int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
+        const std::unique_ptr<PlanewaveExchangeCorrelationDensity> exchange_correlation_density =
+            build_exchange_correlation_density(charge_density_real, number_of_spin_components);
+        std::vector<std::vector<Real>> discarded_potential_by_spin(
+            number_of_spin_components, std::vector<Real>(local_grid_points, 0.0));
+        PlanewaveExchangeCorrelationEvaluation evaluation(planewave_basis_,
+                                                          crystal_structure_,
+                                                          *exchange_correlation_density,
+                                                          discarded_potential_by_spin,
+                                                          kinetic_energy_density);
+        Real energy = functional.evaluate(evaluation);
+        execution_policy_.reduce_within_pool_scalar(energy);
+        return energy;
+    }
+
   protected:
     const PlanewaveBasis& planewave_basis_;
     const Crystal& crystal_structure_;
     const XCFunctional& exchange_correlation_;
     const execution::PlanewaveExecutionPolicy& execution_policy_;
-    /// V_xc evaluation strategy (local-density vs gradient-corrected), fixed at construction.
-    std::unique_ptr<ExchangeCorrelationPotentialCalculator>
-        exchange_correlation_potential_calculator_;
     mutable std::vector<Real> cached_local_ionic_potential_real_;
 
     /**
-     * Build the density seen by the XC functional.
-     * Base implementation copies the valence charge density directly.
-     * Subclasses override to include additional contributions (e.g., NLCC core charge).
+     * The density the exchange-correlation functional sees, borrowing
+     * `charge_density_real`: here the valence density itself. A subclass
+     * overrides it to add what its pseudopotentials contribute (a core charge).
      *
      * The reciprocal-space density is compact: this rank's G-vectors, in the basis'
      * local_density_g_layout(). Its only consumer, the gradient of a GGA, multiplies by iG
      * and transforms straight back, which needs nothing more -- so completing it across
      * the pool, an all-reduce of every G-vector, was a cost with no reader.
      */
-    virtual void build_exchange_correlation_density(
-        const std::vector<std::vector<Real>>& charge_density_real,
-        int number_of_spin_components,
-        std::vector<std::vector<Real>>& exchange_correlation_density,
-        std::vector<std::vector<Complex>>& exchange_correlation_density_g) const {
-        int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
-
-        exchange_correlation_density.assign(number_of_spin_components,
-                                            std::vector<Real>(local_grid_points));
-        exchange_correlation_density_g.assign(number_of_spin_components, {});
-
-        for (int spin_index = 0; spin_index < number_of_spin_components; ++spin_index) {
-            for (int grid_index = 0; grid_index < local_grid_points; ++grid_index) {
-                exchange_correlation_density[spin_index][grid_index] =
-                    charge_density_real[spin_index][grid_index];
-            }
-
-            planewave_basis_.rho_r_to_compact_g(charge_density_real[spin_index],
-                                                exchange_correlation_density_g[spin_index]);
-        }
+    [[nodiscard]] virtual std::unique_ptr<PlanewaveExchangeCorrelationDensity>
+    build_exchange_correlation_density(const std::vector<std::vector<Real>>& charge_density_real,
+                                       int number_of_spin_components) const {
+        return std::make_unique<ValencePlanewaveExchangeCorrelationDensity>(
+            planewave_basis_, crystal_structure_, charge_density_real, number_of_spin_components);
     }
 
   private:
@@ -200,85 +216,6 @@ class PlanewaveEffectivePotentialCalculator {
         return hartree_potential_real;
     }
 
-    void compute_xc_potential_unpolarized(
-        const std::vector<std::vector<Real>>& exchange_correlation_density,
-        const std::vector<std::vector<Complex>>& exchange_correlation_density_g,
-        const std::vector<std::vector<Real>>& charge_density_real,
-        std::vector<Real>& exchange_correlation_potential,
-        EffectivePotentialResult& output) const {
-        int total_grid_points = planewave_basis_.fft_rho().total_grid_points();
-        int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
-        Real cell_volume = crystal_structure_.cell_volume();
-
-        exchange_correlation_potential.assign(local_grid_points, 0.0);
-        std::vector<Real> exchange_correlation_energy_density(local_grid_points);
-
-        /**
-         * Whether this evaluation needs density gradients was decided once, at
-         * construction, by create_exchange_correlation_potential_calculator().
-         */
-        exchange_correlation_potential_calculator_->evaluate_unpolarized(
-            exchange_correlation_density[0],
-            exchange_correlation_density_g[0],
-            exchange_correlation_potential,
-            exchange_correlation_energy_density);
-
-        output.exchange_correlation_energy = 0.0;
-        output.exchange_correlation_potential_energy = 0.0;
-        for (int grid_index = 0; grid_index < local_grid_points; ++grid_index) {
-            output.exchange_correlation_energy += exchange_correlation_energy_density[grid_index] *
-                                                  exchange_correlation_density[0][grid_index];
-            output.exchange_correlation_potential_energy +=
-                exchange_correlation_potential[grid_index] * charge_density_real[0][grid_index];
-        }
-        output.exchange_correlation_energy *= cell_volume / total_grid_points;
-        output.exchange_correlation_potential_energy *= cell_volume / total_grid_points;
-    }
-
-    void compute_xc_potential_spin_polarized(
-        const std::vector<std::vector<Real>>& exchange_correlation_density,
-        const std::vector<std::vector<Complex>>& exchange_correlation_density_g,
-        const std::vector<std::vector<Real>>& charge_density_real,
-        std::vector<Real>& exchange_correlation_potential_up,
-        std::vector<Real>& exchange_correlation_potential_down,
-        EffectivePotentialResult& output) const {
-        int total_grid_points = planewave_basis_.fft_rho().total_grid_points();
-        int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
-        Real cell_volume = crystal_structure_.cell_volume();
-
-        exchange_correlation_potential_up.assign(local_grid_points, 0.0);
-        exchange_correlation_potential_down.assign(local_grid_points, 0.0);
-        std::vector<Real> exchange_correlation_energy_density(local_grid_points);
-
-        /**
-         * Whether this evaluation needs density gradients was decided once, at
-         * construction, by create_exchange_correlation_potential_calculator().
-         */
-        exchange_correlation_potential_calculator_->evaluate_spin_polarized(
-            exchange_correlation_density[0],
-            exchange_correlation_density[1],
-            exchange_correlation_density_g[0],
-            exchange_correlation_density_g[1],
-            exchange_correlation_potential_up,
-            exchange_correlation_potential_down,
-            exchange_correlation_energy_density);
-
-        output.exchange_correlation_energy = 0.0;
-        output.exchange_correlation_potential_energy = 0.0;
-        for (int grid_index = 0; grid_index < local_grid_points; ++grid_index) {
-            Real total_density = exchange_correlation_density[0][grid_index] +
-                                 exchange_correlation_density[1][grid_index];
-            output.exchange_correlation_energy +=
-                exchange_correlation_energy_density[grid_index] * total_density;
-            output.exchange_correlation_potential_energy +=
-                exchange_correlation_potential_up[grid_index] * charge_density_real[0][grid_index] +
-                exchange_correlation_potential_down[grid_index] *
-                    charge_density_real[1][grid_index];
-        }
-        output.exchange_correlation_energy *= cell_volume / total_grid_points;
-        output.exchange_correlation_potential_energy *= cell_volume / total_grid_points;
-    }
-
     /**
      * Combine Hartree, exchange-correlation and ionic local potentials into the
      * real-space effective potential per spin and its reciprocal-space projections.
@@ -290,8 +227,6 @@ class PlanewaveEffectivePotentialCalculator {
         int number_of_spin_components,
         const std::vector<Complex>& local_ionic_potential_g,
         EffectivePotentialResult& output) const {
-        int grid_points = planewave_basis_.fft_rho().total_grid_points();
-
         // Cache the local ionic potential FFT (constant during SCF)
         if (cached_local_ionic_potential_real_.empty()) {
             planewave_basis_.rho_g_to_r(local_ionic_potential_g,

@@ -46,6 +46,18 @@ struct KohnShamQuantumSystemSnapshot {
      */
     std::vector<Matrix<Real>> one_center_occupations;
 
+    /**
+     * ─── Version 4 fields ────────────────────────────────────────────────────
+     * The kinetic energy density τ the functional last read and its derivative
+     * v_τ = ∂E_xc/∂τ, per spin channel on the density grid. v_τ enters the
+     * Hamiltonian as −½∇·(v_τ∇ψ), a term V_eff does not hold, so a
+     * non-self-consistent pass needs it beside V_eff; τ is kept with it so that
+     * the functional can be evaluated again on the saved state. Both are empty
+     * for a functional that does not read τ, and in v1-v3 checkpoints.
+     */
+    std::vector<std::vector<Real>> kinetic_energy_density_real;
+    std::vector<std::vector<Real>> kinetic_potential_real;
+
     virtual ~KohnShamQuantumSystemSnapshot() = default;
 };
 

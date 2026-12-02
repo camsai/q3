@@ -16,6 +16,7 @@
 #include <cmath>
 #include <complex>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "io/logger.hpp"
@@ -31,6 +32,8 @@
 #include "layer_3_representation/pseudopotential/planewave/kleinman_bylander_projector_set.hpp"
 #include "layer_3_representation/quantum_system/kohn_sham/planewave/norm_conserving/init.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/init.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/factory.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/init.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/planewave_potential_utils.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/projector_set_provider.hpp"
 #include "layer_4_computation/effective_potential/internal/hubbard/hubbard.hpp"
@@ -93,6 +96,8 @@ class SerialPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicat
         gamma_origin_is_local_current_ = planewave_basis_.gamma_origin_is_local();
 
         precompute_g_to_fft_mapping(number_of_plane_waves, g_vector_indices, planewave_basis_);
+        kinetic_potential_term_->prepare_kpoint(
+            kpoint_index, number_of_plane_waves, g_vector_indices);
 
         current_projector_set_ = &projector_set_provider_.projector_set(
             kpoint_index,
@@ -152,6 +157,16 @@ class SerialPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicat
                                 cached_scaled_potential_,
                                 input_wavefunctions,
                                 output_hamiltonian_wavefunctions);
+    }
+
+    /**
+     * Take v_τ for the current spin channel and apply it from now on through the
+     * serial term. Until it is called the null term adds nothing. Call before
+     * prepare_kpoint().
+     */
+    void set_kinetic_potential(const std::vector<Real>& kinetic_potential) override {
+        kinetic_potential_term_ = create_assigned_planewave_kinetic_potential_term(
+            crystal_structure_, planewave_basis_, kpoint_grid_, kinetic_potential);
     }
 
     void invalidate_smooth_potential_cache() override {
@@ -477,6 +492,12 @@ class SerialPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicat
                 }
             }
         }
+        /**
+         * 2b. The kinetic-energy-density term −½∇·(v_τ∇ψ) of a meta-GGA or
+         * machine-learned functional; the null term for every other functional.
+         */
+        kinetic_potential_term_->add_to(
+            psi_wavefunctions, hamiltonian_psi_wavefunctions, number_of_vectors);
         auto hpsi_timer_after_fft = std::chrono::high_resolution_clock::now();
 
         /**
@@ -951,6 +972,10 @@ class SerialPlanewaveHamiltonianApplicator : public PlanewaveHamiltonianApplicat
     std::vector<int> g_to_fft_mapping_;
     std::vector<int> minus_g_to_fft_mapping_;
     std::vector<int> g_to_fft_serial_mapping_;
+
+    /// −½∇·(v_τ∇ψ) for the current spin channel; adds nothing until a v_τ is set.
+    std::unique_ptr<PlanewaveKineticPotentialTerm> kinetic_potential_term_ =
+        create_null_planewave_kinetic_potential_term();
 
     // ─── Cached data ────────────────────────────────────────────────
 

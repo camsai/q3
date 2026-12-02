@@ -64,6 +64,28 @@ TEST(Crystal, ReciprocalLattice_Orthogonality) {
     }
 }
 
+/**
+ * A k-point's Cartesian coordinates are Σ_i k_i b_i: each unit fractional point
+ * is its own reciprocal vector, and fcc's X point, (0, 1/2, 1/2) in crystal
+ * coordinates, is (0, 1, 0) in units of 2π/a.
+ */
+TEST(Crystal, CartesianKpointCombinesTheReciprocalLatticeVectors) {
+    const Crystal crystal_structure = make_si_fcc();
+    const Matrix3x3& reciprocal_lattice_vectors = crystal_structure.reciprocal_lattice_vectors();
+    const Vector3D unit_points[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    for (int vector_index = 0; vector_index < 3; ++vector_index) {
+        const Vector3D cartesian = crystal_structure.cartesian_kpoint(unit_points[vector_index]);
+        for (int dimension = 0; dimension < 3; ++dimension) {
+            EXPECT_EQ(cartesian[dimension], reciprocal_lattice_vectors[vector_index][dimension]);
+        }
+    }
+
+    const Vector3D x_point = crystal_structure.cartesian_kpoint({0.0, 0.5, 0.5});
+    EXPECT_NEAR(x_point.x, 0.0, 1e-14);
+    EXPECT_NEAR(x_point.y, 1.0, 1e-14);
+    EXPECT_NEAR(x_point.z, 0.0, 1e-14);
+}
+
 // ── tpiba = 2π/alat ────────────────────────────────────────────────
 TEST(Crystal, Tpiba) {
     Real cell_dimension_1 = 10.263048;
@@ -94,6 +116,33 @@ TEST(Crystal, AtomPositions) {
     EXPECT_NEAR(t1.x, 0.25, 1e-12);
     EXPECT_NEAR(t1.y, 0.25, 1e-12);
     EXPECT_NEAR(t1.z, 0.25, 1e-12);
+}
+
+/**
+ * The Cartesian positions in bohr are the crystal coordinates times the lattice
+ * vectors in bohr: silicon's second atom at (1/4, 1/4, 1/4) sits at
+ * alat (−1/4, 1/4, 1/4), and a position outside the cell stays outside it.
+ */
+TEST(Crystal, AtomicPositionsInBohrAreCartesian) {
+    const Real lattice_parameter = 10.263048;
+    Crystal crystal_structure = make_si_fcc(lattice_parameter);
+    crystal_structure.add_atom({0, {1.25, 0.0, 0.0}});
+    crystal_structure.compute_derived_quantities();
+
+    const std::vector<Vector3D> positions = crystal_structure.atomic_positions_bohr();
+    ASSERT_EQ(positions.size(), 3u);
+    const Vector3D expected[3] = {Vector3D{0.0, 0.0, 0.0},
+                                  Vector3D{-0.25, 0.25, 0.25} * lattice_parameter,
+                                  Vector3D{-0.625, 0.0, 0.625} * lattice_parameter};
+    for (int atom_index = 0; atom_index < 3; ++atom_index) {
+        const Vector3D alat_units = crystal_structure.convert_from_crystal_to_cartesian(atom_index);
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT_NEAR(positions[atom_index][axis], expected[atom_index][axis], 1e-12)
+                << "atom " << atom_index << ", axis " << axis;
+            EXPECT_NEAR(positions[atom_index][axis], alat_units[axis] * lattice_parameter, 1e-12)
+                << "atom " << atom_index << ", axis " << axis;
+        }
+    }
 }
 
 // ── Unsupported bravais_lattice_index throws ────────────────────────────────────────

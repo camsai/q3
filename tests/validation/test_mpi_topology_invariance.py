@@ -288,13 +288,22 @@ def test_topology_invariance_1_vs_4_ranks(q3_bin, tmp_path):
     )
 
 
-SHARED_POOL_FORCE_TOLERANCE_RY_PER_BOHR = 1.0e-8
+SHARED_POOL_FORCE_TOLERANCE_RY_PER_BOHR = 1.0e-7
 """
 How far a force may move when two ranks share the pool (in Ry/bohr).
 
-The same bound the pool counts use below. Measured on 2H-SiC: 1e-10 per
-contribution and 5e-15 after symmetrization. The defect this guards against was
-0.45 Ry/bohr there, and 0.2-0.6 Ry/bohr on the reported cells.
+Set by where the two runs stop, not by the arithmetic that differs between them.
+Splitting the plane waves reorders sums, so the two SCF trajectories part at
+round-off, here from iteration 26 of 36, and each stops as soon as its
+residuals pass the 1e-12 threshold. Neither run's forces are settled any better
+than that: against the same run taken to 1e-16, the one-rank forces at 1e-12
+are 1.7e-8 Ry/bohr off and the shared-pool ones 4.6e-8. The two runs are
+4.4e-8 apart at 1e-12, 2.1e-8 at 1e-14 and 5e-9 at 1e-16, with the energies
+4e-13 Ry apart throughout. While the PAW on-site occupancies were damped
+outside the density mixer the same pair agreed to 2e-14, because a run waiting
+for the damping went on far past its threshold in everything else; 1e-8 held
+then for that reason. The defect this guards against was 0.45 Ry/bohr on
+2H-SiC, and 0.2-0.6 Ry/bohr on the reported cells.
 """
 
 
@@ -339,6 +348,20 @@ def test_forces_are_the_same_when_ranks_share_a_kpoint_pool(q3_bin, tmp_path):
     )
 
 
+PAW_POOL_ONE_CENTER_ENERGY_TOLERANCE_RYDBERG = 1.0e-7
+"""
+How far the one-center energy contribution may move between pool counts (in Ry).
+
+Looser than the total energy's 1e-8 on purpose. The total is second order in
+what the SCF leaves behind and a single contribution is first order: taken from
+a 1e-12 threshold to 1e-16, the same run's one-center term moves by 6.2e-8 Ry
+while its total moves by 1.8e-12. Runs on different pool counts part at
+round-off and stop at different points inside that ball; 3.4e-8 Ry was measured
+between one pool and two. While the on-site occupancies were damped outside the
+density mixer a run went on far past its threshold and 1e-8 held.
+"""
+
+
 def test_paw_energy_force_and_stress_are_kpoint_pool_invariant(q3_bin, tmp_path):
     """Committed PAW data give the same complete properties on 1, 2, and 4 pools."""
     results_by_number_of_pools = {
@@ -370,7 +393,7 @@ def test_paw_energy_force_and_stress_are_kpoint_pool_invariant(q3_bin, tmp_path)
                 energy_contribution(candidate, "one_center")
                 - energy_contribution(baseline, "one_center")
             )
-            < 1.0e-8
+            < PAW_POOL_ONE_CENTER_ENERGY_TOLERANCE_RYDBERG
         )
         assert (
             max(
@@ -381,7 +404,7 @@ def test_paw_energy_force_and_stress_are_kpoint_pool_invariant(q3_bin, tmp_path)
                 for atom in range(len(atomic_forces(baseline)))
                 for direction in range(3)
             )
-            < 1.0e-8
+            < SHARED_POOL_FORCE_TOLERANCE_RY_PER_BOHR
         )
         assert (
             max(

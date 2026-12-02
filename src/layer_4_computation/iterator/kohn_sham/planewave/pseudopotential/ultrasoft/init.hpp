@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <vector>
 
 #include "layer_0_core/math/linear_algebra/blas.hpp"
@@ -20,6 +21,8 @@
 #include "layer_3_representation/pseudopotential/planewave/kleinman_bylander_projector_set.hpp"
 #include "layer_3_representation/quantum_system/kohn_sham/planewave/ultrasoft/init.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/refusing.hpp"
 
 namespace q3 {
 using namespace q3::blas;
@@ -53,6 +56,20 @@ class UltrasoftPlanewavePseudopotentialKohnShamSCFIterator
     }
 
   protected:
+    /**
+     * Ultrasoft and PAW densities carry an augmentation part, and so would their
+     * kinetic energy density; that part is not implemented, so a functional that
+     * reads τ is offered a refusal, which stops the run at the first evaluation
+     * of the functional, before the first solve, rather than the plane-wave part
+     * alone. A functional that does not read τ gets the null source instead.
+     */
+    std::unique_ptr<PlanewaveKineticEnergyDensitySource> create_kinetic_energy_density() override {
+        return std::make_unique<RefusingPlanewaveKineticEnergyDensitySource>(
+            "This exchange-correlation functional depends on the kinetic energy density, "
+            "which is implemented for norm-conserving pseudopotentials only: the "
+            "augmentation part that ultrasoft and PAW datasets add to it is missing.");
+    }
+
     Matrix<Real> projector_overlap_coefficients_;
 
     /**
@@ -246,14 +263,15 @@ class UltrasoftPlanewavePseudopotentialKohnShamSCFIterator
      * instead of per-projector-per-band zdotc calls.
      */
     /**
-     * Virtual so PAW can damp the result before it is used.
+     * Virtual so PAW can symmetrize the result and measure it against the
+     * occupancies D was built from before anything uses it.
      *
      * The coefficients feed two things — the augmentation charge on the grid and, for
-     * PAW, the on-site D matrix — and the second closes a loop that the
-     * density mixer cannot reach: ρ_ij is recomputed from fresh ψ every step,
-     * so its feedback gain is 1 no matter how small the mixing beta. That is
-     * harmless while the on-site terms are small, and not harmless for a
-     * dataset with a stiff channel, which is why PAW overrides this.
+     * PAW, the on-site D matrix — and the second closes a loop of its own:
+     * ρ_ij is recomputed from fresh ψ every step and fed back through D. PAW
+     * hands that loop to the density mixer with the density (see its
+     * `mix_density`); ultrasoft has no such loop, since its D does not depend
+     * on ρ_ij.
      */
     virtual void accumulate_projector_overlaps() {
         const auto& pseudopotential_snapshot = *quantum_system_snapshot_;

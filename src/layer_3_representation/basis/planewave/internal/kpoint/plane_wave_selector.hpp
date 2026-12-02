@@ -48,14 +48,7 @@ class PlaneWaveSelector {
                        int band_size = 1) {
         Real two_pi_over_lattice_parameter_squared =
             crystal_structure.two_pi_over_lattice_parameter_squared();
-        const Matrix3x3& reciprocal_lattice = crystal_structure.reciprocal_lattice_vectors();
-
-        Vector3D k_cartesian;
-        for (int dimension = 0; dimension < 3; dimension++) {
-            k_cartesian[dimension] = k_coordinates.x * reciprocal_lattice[0][dimension] +
-                                     k_coordinates.y * reciprocal_lattice[1][dimension] +
-                                     k_coordinates.z * reciprocal_lattice[2][dimension];
-        }
+        const Vector3D k_cartesian = crystal_structure.cartesian_kpoint(k_coordinates);
 
         Real wavefunction_cutoff_squared =
             energy_cutoff_wavefunction / two_pi_over_lattice_parameter_squared;

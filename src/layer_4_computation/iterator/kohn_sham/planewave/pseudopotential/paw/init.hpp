@@ -7,17 +7,20 @@
  * iterator rather than standing beside it. Everything the ultrasoft pathway
  * does is what PAW needs too — the compensation charge on the grid, the
  * S-operator from the dataset's q_ij, the projector overlap coefficients — and
- * three things are added on top:
+ * four things are added on top:
  *
  *   1. **D gets a one-center term.** After the ultrasoft D is built from
- *      ∫v_eff·Q, (D¹ − D̃¹)_Hxc is added per atom, refreshed each step from
- *      the current occupancies.
+ *      ∫v_eff·Q, (D¹ − D̃¹)_Hxc is added per atom, rebuilt each step from the
+ *      mixed occupancies.
  *   2. **The total energy gets Σ_a (E¹_a − Ẽ¹_a),** and the double-counting
  *      correction gets −Σ_a Σ_ij ρ_ij D^oc_ij.
  *   3. **ρ_ij is symmetrized over the point group** before either of those
  *      reads it. Ultrasoft needs no such step: its only consumer of ρ_ij is
  *      the augmentation charge, which reaches the grid and is repaired there
  *      by the density symmetrizer. The one-centre terms never touch a grid.
+ *   4. **ρ_ij is mixed with the density.** It is a second self-consistent
+ *      quantity, so it goes through the density mixer as part of the mixed
+ *      state rather than straight back into D; see `mix_density`.
  *
  * That second subtraction is not optional bookkeeping. The one-center
  * potential entered the band energy through D, so without removing it the
@@ -46,6 +49,8 @@
  */
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -64,8 +69,21 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
         : UltrasoftPlanewavePseudopotentialKohnShamSCFIterator(std::move(config)) {}
     ~PawPlanewavePseudopotentialKohnShamSCFIterator() override = default;
 
+    /**
+     * The occupancies D's one-centre term is built from, which is what a
+     * checkpoint has to carry beside the potential: a reader rebuilds the term
+     * from them and diagonalizes with both.
+     *
+     * After a converged run these are the occupancies the bands produced. A run
+     * that stopped unconverged holds a potential from the mixed density, and
+     * the mixed occupancies are the ones that go with it; the output ones would
+     * pair one state's D with another's potential. Before a run has any input
+     * occupancies, the accumulated array is all there is.
+     */
     [[nodiscard]] std::vector<Matrix<Real>> one_center_occupations() const override {
-        return projector_overlap_coefficients_by_spin_;
+        if (input_projector_overlaps_by_spin_.empty())
+            return projector_overlap_coefficients_by_spin_;
+        return input_projector_overlaps_by_spin_;
     }
 
     [[nodiscard]] bool requires_one_center_occupations() const override {
@@ -97,167 +115,201 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
      * a self-consistent run, which builds the term from its own occupations.
      */
     std::vector<Matrix<Real>> preloaded_one_center_occupations_;
-    Matrix<Real> previous_projector_overlaps_;
-    std::vector<Matrix<Real>> previous_projector_overlaps_by_spin_;
 
     /**
-     * ρ_ij^out per spin: the occupancies this iteration's ψ produced,
-     * symmetrized, *before* damping replaces them with the next input. The
-     * energy needs all three arrays -- in, out and mixed -- and damping
-     * overwrites the out array in place, so this is the copy that survives.
+     * ρ_ij^in per spin: the occupancies D's one-centre term is built from.
+     *
+     * ρ_ij's counterpart of the input density — the mixer's output from the
+     * previous iteration — while `projector_overlap_coefficients_by_spin_`
+     * holds ρ_ij^out, what this iteration's ψ project onto. Only per spin: the
+     * one-centre terms read nothing else, and the total is their sum.
+     *
+     * Empty until a run's first occupancies exist. Its first iteration
+     * diagonalizes before any, with whatever one-centre term the engine holds
+     * -- none, on a fresh engine -- so there is no input that iteration's
+     * output could be paired with.
      */
-    std::vector<Matrix<Real>> output_projector_overlaps_by_spin_;
+    std::vector<Matrix<Real>> input_projector_overlaps_by_spin_;
 
     /**
-     * Σ ρ_ij^out · D^oc(ρ^in): the part of the band energy that D's one-centre
-     * term put there. Band energy is a sum over ψ_out, whose projections are
-     * ρ^out, against the Hamiltonian this iteration was diagonalized with,
-     * whose one-centre D was built from ρ^in -- so this is what the
-     * double-counting term has to remove.
-     */
-    Real one_center_band_energy_term_{0.0};
-
-    /**
-     * −Σ (ρ_ij^mix − ρ_ij^out) · D^oc(ρ^mix): the one-centre half of the SCF
-     * correction, the term that makes the reported energy second order in the
-     * on-site residual. The grid density has always had its half
-     * (`compute_delta_escf_correction`); see `compute_double_counting_correction`
-     * for why the one-centre channel needs one too.
-     */
-    Real one_center_scf_correction_{0.0};
-
-    /**
-     * ‖ρ_ij^fresh − ρ_ij^damped‖² — how far the occupancies just accumulated
-     * from ψ are from the ones that built D for this iteration, *before* the
-     * damping factor scales the step actually taken. Same squared-magnitude
+     * ‖ρ_ij^out − ρ_ij^in‖² — how far the occupancies just accumulated from ψ
+     * are from the ones that built D for this iteration. Same squared-magnitude
      * convention `density_residual_` uses, and the same role
      * `hubbard_occupation_residual_` plays for DFT+U: it is what tells the SCF
-     * that the on-site channel is still moving.
+     * that the on-site channel is still moving. The largest of the per-spin
+     * values and the total's, so a moment moving under a fixed total counts.
      *
-     * Large sentinel until the first real damping step, so it can never make a
-     * run look converged before ρ_ij has been compared against anything.
+     * Large sentinel while there is no input to compare against, so it can
+     * never make a run look converged before ρ_ij has been compared against
+     * anything.
      */
     Real occupancy_residual_{std::numeric_limits<Real>::max()};
 
     /**
-     * How far ρ_ij is allowed to move per iteration. Chosen to be loose enough
-     * that Si and C converge in the same iteration count they did undamped,
-     * and tight enough to hold the stiff Cu channel.
+     * Weight of ‖ρ_ij^out − ρ_ij^in‖² in the residual norm the density mixer
+     * minimizes, beside the density's Hartree-metric dr2.
+     *
+     * The density's metric sees ρ_ij only through the compensation charge, so
+     * it weights a channel by roughly the square of that channel's
+     * augmentation charge, and a combination carrying no multipole moment not
+     * at all. With no weight of its own the mixer has nothing to remove a slow
+     * on-site mode with once the density has converged. With a weight of one
+     * the on-site residual swamps dr2 while the density is still far off, and
+     * the early steps overshoot. The value is chosen from iteration counts
+     * over families of cells, not single runs, because a single run's count
+     * depends on its trajectory: see KNOWN-ISSUES.md, "PAW on-site occupancies
+     * are mixed with the density".
      */
-    static constexpr Real occupancy_damping_ = 0.4;
+    static constexpr Real occupancy_metric_weight_ = 0.01;
 
     void on_charge_density_initialized() override {
         UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::on_charge_density_initialized();
         if (!one_center_terms_.is_active()) {
+            /**
+             * Every process holds the whole of ρ_ij, so the atoms are dealt
+             * out over all of them rather than every process repeating all of
+             * them. Each atom's term then comes from one process's copy, which
+             * also makes D the same on every process to the last bit, where
+             * copies that came out of each pool's own mixing step may not be.
+             */
+            one_center_terms_.distribute_atoms_over(execution_policy());
             one_center_terms_.build(
                 crystal_structure(),
                 quantum_system_snapshot_->pseudopotential_basis().pseudopotential_set(),
-                exchange_correlation());
+                exchange_correlation().pointwise());
             log::info("     PAW: one-center engine active for {} atoms",
                       crystal_structure().number_of_atoms());
             build_occupation_symmetrizer();
         }
-        if (!preloaded_one_center_occupations_.empty())
+        /**
+         * A run starts with no input occupancies. Any left by an earlier run on
+         * this iterator were another geometry's, and the mixer that would pair
+         * them with this run's has been rebuilt without them.
+         */
+        input_projector_overlaps_by_spin_.clear();
+        occupancy_residual_ = std::numeric_limits<Real>::max();
+        if (occupations_are_preloaded())
             restore_one_center_occupations();
     }
 
-    void construct_density_from_states() override {
-        UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::construct_density_from_states();
-        /**
-         * A run given the converged occupations keeps the one-centre term built
-         * from them. The ones just accumulated come from this run's own k-points
-         * and occupations -- a band path's, say -- and rebuilding the term from
-         * them would hand the first-iteration re-diagonalization a different D
-         * than the pass it repeats.
-         */
-        /**
-         * D still holds the one-centre term built from ρ^in -- the one the
-         * Hamiltonian just diagonalized used -- so this is the moment to
-         * contract it with ρ^out.
-         */
-        one_center_band_energy_term_ =
-            contract_with_one_center_potential(output_projector_overlaps_by_spin_);
-        if (!preloaded_one_center_occupations_.empty()) {
-            update_one_center_scf_correction();
+    /**
+     * Symmetrize the occupancies just accumulated and measure how far they are
+     * from the ones that built D.
+     *
+     * They are used as they come: the augmentation charge on the grid is built
+     * from them straight after this, so the output density is the density of
+     * this iteration's ψ, compensation charge included. What moves ρ_ij towards
+     * self-consistency is the mixing step in `mix_density`, not this one.
+     */
+    void accumulate_projector_overlaps() override {
+        UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::accumulate_projector_overlaps();
+        symmetrize_projector_overlaps();
+        occupancy_residual_ = residual_against_input_occupations();
+    }
+
+    /**
+     * Mix ρ_ij with the density, in the same step and with the same
+     * coefficients.
+     *
+     * ρ_ij is recomputed from fresh ψ every step and feeds back through D, a
+     * loop the density mixer cannot reach on its own: lowering the mixing beta
+     * does nothing to it, which is how the problem identifies itself. Whether
+     * the loop matters is a property of the dataset. The PseudoDojo Cu PAW
+     * dataset has a second p channel carrying an augmentation charge of 25.2
+     * electrons and D_ion of −71.8 Ry, giving a one-center D of ~217 Ry, and
+     * fed straight back that loop oscillates between two states ±212 Ry apart.
+     *
+     * It used to be damped instead, ρ_ij moving 0.4 of the way to the fresh
+     * array each step. That held copper, but it set the pace of every PAW
+     * run: a 64-atom silicon cell whose energy and density had settled by
+     * iteration 21 ran to iteration 32 waiting for the damped occupancies. As
+     * part of the mixed state, ρ_ij is extrapolated from the same history as
+     * the density, so a slow mode that history spans is removed rather than
+     * waited out. The fixed point is unchanged: at self-consistency
+     * ρ_ij^out = ρ_ij^in, mixed or not.
+     *
+     * The per-spin arrays are what is mixed, so ρ↑ + ρ↓ cannot drift from the
+     * total: every spin channel is moved by the same linear combination, and
+     * the total is their sum.
+     *
+     * A run's first iteration has no input occupancies -- see
+     * `input_projector_overlaps_by_spin_` -- and passes only the density; its
+     * output occupancies become the first input. The mixer starts its history
+     * afresh when the occupancies first join it, since entries without them
+     * cannot be extrapolated with entries that have them.
+     */
+    void mix_density(const std::vector<std::vector<Real>>& input_density_for_mixing) override {
+        if (occupations_are_preloaded() || input_projector_overlaps_by_spin_.empty()) {
+            UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::mix_density(
+                input_density_for_mixing);
+            if (!occupations_are_preloaded())
+                input_projector_overlaps_by_spin_ = projector_overlap_coefficients_by_spin_;
             return;
         }
+        AuxiliaryMixingVector occupations;
+        occupations.input = flatten_by_spin(input_projector_overlaps_by_spin_);
+        occupations.output = flatten_by_spin(projector_overlap_coefficients_by_spin_);
+        occupations.metric_weight = occupancy_metric_weight_;
+        mixer_->mix(input_density_for_mixing,
+                    charge_density_real_,
+                    number_of_spin_components(),
+                    occupations);
+        unflatten_by_spin(occupations.output, input_projector_overlaps_by_spin_);
+    }
+
+    /**
+     * Both halves of the potential from the input state: the grid's V_Hxc from
+     * the input density, and D's one-centre term with E¹ − Ẽ¹ from ρ_ij^in.
+     *
+     * E¹ − Ẽ¹ is set here for the reason E_Hartree and E_xc are set in the
+     * base: it is a by-product of building the potential, evaluated at the
+     * state the potential is built from. After a mixing step that is the mixed
+     * one, which `compute_delta_escf_correction` carries back to the output; at
+     * convergence `restore_density_at_convergence` has made it the output.
+     *
+     * A run reading ρ_ij from a checkpoint built the term once, when the
+     * occupations were restored, and it stands for the whole run.
+     */
+    void update_effective_potential() override {
+        UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::update_effective_potential();
+        if (occupations_are_preloaded() || input_projector_overlaps_by_spin_.empty())
+            return;
         auto timer_one_center_start = std::chrono::high_resolution_clock::now();
         refresh_one_center_terms();
-        update_one_center_scf_correction();
         auto timer_one_center_end = std::chrono::high_resolution_clock::now();
         log::info(
             "    PAW one-center refresh: {:.1f} ms",
             std::chrono::duration<double, std::milli>(timer_one_center_end - timer_one_center_start)
                 .count());
+        energies_.one_center_energy = one_center_terms_.energy();
     }
 
     /**
-     * Damp ρ_ij between iterations, the way QE mixes `rho%bec` alongside the
-     * density.
-     *
-     * Without this the on-site occupancies are recomputed from fresh ψ every
-     * step and fed straight back through D, a loop with gain 1 that the
-     * density mixer cannot damp — lowering the mixing beta does nothing to it,
-     * which is how the problem identifies itself. Whether that matters is a
-     * property of the dataset: Q3 converges Si and C undamped, but the
-     * PseudoDojo Cu PAW dataset has a second p channel carrying an
-     * augmentation charge of 25.2 electrons and D_ion of −71.8 Ry, giving a
-     * one-center D of ~217 Ry, and the loop oscillates between two states
-     * ±212 Ry apart until it is damped.
-     *
-     * Linear damping rather than the full mixer: the fixed point is unchanged
-     * either way, since at self-consistency the new and old occupancies are
-     * equal, so this only sets how fast the loop is allowed to move. Feeding
-     * ρ_ij through the density mixer as QE does would converge stiff cases in
-     * fewer iterations, and is the upgrade if one proves too slow.
-     *
-     * The damped array is what the augmentation charge on the grid sees too,
-     * which is deliberate: the density and the on-site terms have to be built
-     * from the same occupancies or the energy is not a functional of one state.
+     * At convergence the run reports the output state, as for the density: the
+     * occupancies ψ produced become the ones D's one-centre term and E¹ − Ẽ¹
+     * are built from, which `finalize()` does next through
+     * `update_effective_potential()`.
      */
-    void accumulate_projector_overlaps() override {
-        UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::accumulate_projector_overlaps();
-        symmetrize_projector_overlaps();
-        output_projector_overlaps_by_spin_ = projector_overlap_coefficients_by_spin_;
-        /**
-         * The per-spin arrays are damped by the same factor and in the same
-         * step. Damping them independently, or damping only the total, would
-         * let ρ↑ + ρ↓ drift away from the total the augmentation charge on the
-         * grid was built from, and the energy would stop being a functional of
-         * one state.
-         */
-        occupancy_residual_ =
-            damp_towards_previous(projector_overlap_coefficients_, previous_projector_overlaps_);
-        previous_projector_overlaps_by_spin_.resize(projector_overlap_coefficients_by_spin_.size());
-        for (size_t spin = 0; spin < projector_overlap_coefficients_by_spin_.size(); spin++)
-            occupancy_residual_ =
-                std::max(occupancy_residual_,
-                         damp_towards_previous(projector_overlap_coefficients_by_spin_[spin],
-                                               previous_projector_overlaps_by_spin_[spin]));
+    void restore_density_at_convergence() override {
+        UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::restore_density_at_convergence();
+        if (!occupations_are_preloaded())
+            input_projector_overlaps_by_spin_ = projector_overlap_coefficients_by_spin_;
     }
 
     /**
      * The density residual alone cannot see the on-site channel.
      *
-     * ρ_ij is a second self-consistent quantity with its own feedback loop,
-     * damped here at a fixed rate rather than driven by the density mixer, and
-     * it converges more slowly than the density and with a period-2
-     * oscillation. Measured on Cu PAW at 80 Ry, the density residual runs two
-     * to four orders of magnitude below ‖δρ_ij‖² near convergence, and the gap
-     * widens as the run proceeds: at dr2 = 1.5e-13 the occupancy residual is
-     * still 6.7e-10. ρ_ij reaches the grid only through the compensation
-     * charge, which is confined to the augmentation sphere and so sits at the
-     * high-|G| end the Hartree metric's 1/|G|² weight suppresses, while the
-     * one-center energy integrates it unweighted. Exiting on dr2
-     * alone therefore stops while E¹ − Ẽ¹ is still moving, and because the
-     * one-center channel has no first-order SCF correction of its own (the
-     * `delta_escf` analogue that makes the grid part second-order in its
-     * error), that residual motion lands in the total energy at first order.
-     * On Cu at 80 Ry that left ~0.6 mRy of scatter in the total energy while
-     * the stress on the same runs moved only ~0.4 kbar, which is why the
-     * defect reads as an energy-only one: the stress is evaluated once from
-     * the final state rather than assembled across iterations, so it carries
-     * no analogous first-order term.
+     * ρ_ij reaches the grid only through the compensation charge, which is
+     * confined to the augmentation sphere and so sits at the high-|G| end the
+     * Hartree metric's 1/|G|² weight suppresses -- and only the combinations of
+     * ρ_ij that carry a multipole moment reach the grid at all -- while the
+     * one-center energy integrates every one of them. Measured on Cu PAW at
+     * 80 Ry, when ρ_ij was damped rather than mixed, the density residual ran
+     * two to four orders of magnitude below ‖δρ_ij‖² near convergence (at
+     * dr2 = 1.5e-13 the occupancy residual was still 6.7e-10), and exiting on
+     * dr2 alone left ~0.6 mRy of scatter in the total energy. Mixing ρ_ij with
+     * the density lets one solver drive both, but it does not make dr2 report
+     * what the grid cannot see, so the exit still asks both.
      *
      * Same reasoning, same shape as the DFT+U occupation-matrix gate in
      * `PlanewavePseudopotentialKohnShamSCFIterator::is_iteration_converged()`:
@@ -266,10 +318,8 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
      *
      * `occupancy_residual_` is refreshed in `accumulate_projector_overlaps()`,
      * which `perform_iteration()` always runs before this is checked, so it is
-     * never stale by an iteration. It is computed from arrays the ultrasoft
-     * accumulation has already pool- and band-reduced, by pure arithmetic with
-     * a rank-invariant damping scalar, so it needs no reduction of its own --
-     * unlike `density_residual_`, whose per-rank FFTW plan noise does.
+     * never stale by an iteration, and every rank holds the same value -- see
+     * `residual_against_input_occupations` for why that takes a reduction.
      */
     bool is_iteration_converged() const override {
         return UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::is_iteration_converged() &&
@@ -277,28 +327,15 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
     }
 
     /**
-     * One damping step, in place; seeds `previous` on the first call.
-     *
-     * Returns ‖fresh − damped‖² for that array, or the unconverged sentinel on
-     * the seeding call, where there is no previous array to have moved away
-     * from and zero would be a false "already converged".
+     * The occupancy residual beside dr2 on the iteration line, so that the
+     * second half of the exit condition is as visible as the first. Left off
+     * while there is nothing to report: the first iteration, and a run whose
+     * occupations came from a checkpoint.
      */
-    [[nodiscard]] Real damp_towards_previous(Matrix<Real>& current_matrix,
-                                             Matrix<Real>& previous_matrix) const {
-        auto& current = current_matrix.raw();
-        auto& previous = previous_matrix.raw();
-        if (previous.size() != current.size()) {
-            previous_matrix = current_matrix;
-            return std::numeric_limits<Real>::max();
-        }
-        Real residual = 0.0;
-        for (size_t index = 0; index < current.size(); index++) {
-            Real step = current[index] - previous[index];
-            residual += step * step;
-            current[index] = previous[index] + occupancy_damping_ * step;
-        }
-        previous_matrix = current_matrix;
-        return residual;
+    [[nodiscard]] std::string additional_residual_report() const override {
+        if (occupations_are_preloaded() || occupancy_residual_ == std::numeric_limits<Real>::max())
+            return "";
+        return fmt::format("   occupancy residual = {:.2e}", occupancy_residual_);
     }
 
     void prepare_hamiltonian() override {
@@ -312,51 +349,55 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
     }
 
     /**
-     * −Σ_a Σ_ij ρ_ij D^oc_ij, on top of the base's −∫ρ·V_Hxc.
+     * −Σ_σ Σ_a Σ_ij ρ^out_ij D^oc_ij(ρ^in), on top of the base's −∫ρ·V_Hxc.
      *
      * The base's term corrects for the grid potential inside the band energy;
      * this corrects for the on-site potential that entered it through D. They
      * are the same correction applied to two different parts of the same sum,
      * which is why this adds rather than replaces.
+     *
+     * It has to remove exactly what the band energy holds: ψ_out's projections
+     * against the D this iteration was diagonalized with. Both are what it sees
+     * when it runs. `projector_overlap_coefficients_by_spin_` is ρ^out, and the
+     * one-centre term is still the one built from ρ^in, rebuilt only with the
+     * potential (`update_effective_potential`). The grid half matches the same
+     * way, because the compensation charge in the output density was built from
+     * ρ^out as well, so ∫ρ_out·V_in removes exactly the Σ ρ^out_ij ∫V_in·Q_ij
+     * the band energy holds.
      */
     Real compute_double_counting_correction() const override {
         Real correction = UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::
             compute_double_counting_correction();
-        /**
-         * Three occupancy arrays are in play by the time the energy is
-         * assembled, and each term has to use the right one:
-         *
-         *   ρ^in   built the D this iteration's Hamiltonian was diagonalized with
-         *   ρ^out  the projections of the ψ that came out of it
-         *   ρ^mix  the damped array the next iteration will start from, which
-         *          is also what E¹ and the refreshed D^oc are now built from
-         *
-         * The band energy contains Σ ρ^out · D^oc(ρ^in), so that is what is
-         * removed, and E¹ is evaluated at ρ^mix with the first-order term that
-         * carries it back to ρ^out:
-         *
-         *   E¹(ρ^out) ≈ E¹(ρ^mix) − Σ (ρ^mix − ρ^out) · D^oc(ρ^mix)
-         *
-         * which is the one-centre half of the SCF correction and the same
-         * expansion `compute_delta_escf_correction` makes for the grid. With
-         * both, the reported energy is second order in the residual of either
-         * channel. Quantum ESPRESSO's `delta_escf` carries the same PAW term.
-         *
-         * What this used to subtract was Σ ρ^mix · D^oc(ρ^mix), mixed against
-         * refreshed, while the band energy holds out against input. The
-         * difference, Σ ρ^out · (D^oc(ρ^mix) − D^oc(ρ^in)), is first order in
-         * the step the damping takes, and the damping takes a fixed fraction
-         * of the residual -- so the energy carried an error first order in the
-         * on-site residual. On silicon PAW at Γ that kept the energy drifting
-         * by ~3e-9 Ry per iteration after the density residual had reached
-         * 1e-14, and left a run stopped at a 1e-12 threshold 6e-9 Ry from
-         * where it settles.
-         *
-         * At self-consistency the three arrays coincide and this reduces to
-         * the old expression, so a converged energy does not move; what moves
-         * is how close an unconverged one already is.
-         */
-        return correction - one_center_band_energy_term_ + one_center_scf_correction_;
+        return correction -
+               contract_with_one_center_potential(projector_overlap_coefficients_by_spin_);
+    }
+
+    /**
+     * The base's −∫(ρ_mix − ρ_out)·V_Hxc(ρ_mix), and its one-centre counterpart
+     * −Σ (ρ_ij^mix − ρ_ij^out)·D^oc(ρ^mix).
+     *
+     * E¹ − Ẽ¹ is evaluated at the mixed occupancies for the reason E_Hxc is
+     * evaluated at the mixed density: that is the state the next potential is
+     * built from. The first-order term carries it back to the output,
+     *
+     *   E¹(ρ^out) ≈ E¹(ρ^mix) − Σ (ρ^mix − ρ^out) · D^oc(ρ^mix),
+     *
+     * so the energy reported each iteration is second order in the residual
+     * of either channel. Without it the energy carried an error first order in
+     * the on-site residual: on silicon PAW at Γ that kept it drifting by
+     * ~3e-9 Ry per iteration after the density residual had reached 1e-14.
+     *
+     * Not on a run reading ρ_ij from a checkpoint: its occupancies are held
+     * rather than mixed, and E¹ − Ẽ¹ stays the checkpoint's.
+     */
+    Real compute_delta_escf_correction() const override {
+        Real correction =
+            UltrasoftPlanewavePseudopotentialKohnShamSCFIterator::compute_delta_escf_correction();
+        if (occupations_are_preloaded())
+            return correction;
+        return correction -
+               (contract_with_one_center_potential(input_projector_overlaps_by_spin_) -
+                contract_with_one_center_potential(projector_overlap_coefficients_by_spin_));
     }
 
     void compute_energy_components() override {
@@ -416,20 +457,29 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
             for (size_t index = 0; index < total.size(); index++)
                 total[index] += values[index];
         }
+        input_projector_overlaps_by_spin_ = preloaded;
         refresh_one_center_terms();
         log::info("     PAW: one-center terms built from the checkpoint's on-site occupations");
+    }
+
+    /**
+     * Whether ρ_ij was handed over from a checkpoint, and so is held for the
+     * whole run rather than made self-consistent by it.
+     */
+    [[nodiscard]] bool occupations_are_preloaded() const {
+        return !preloaded_one_center_occupations_.empty();
     }
 
     /**
      * Build the ρ_ij symmetrizer from this cell's operations and datasets.
      *
      * Skipped, leaving the symmetrizer inactive, exactly when the density
-     * symmetrizer stood down: `control.disable_symmetry`, a Γ-only basis, or a
-     * cell whose only operation is the identity. Two of those are correctness
-     * conditions rather than optimizations — a Γ-only run's half-sphere basis
-     * breaks the point group by construction, and `disable_symmetry` is the
-     * escape hatch for a cell whose spglib operations are not the ones the user
-     * means — and the third is a no-op either way. Asking the density
+     * symmetrizer stood down: `control.disable_symmetry`, or a cell whose only
+     * operation is the identity. The first is a correctness condition rather
+     * than an optimization — `disable_symmetry` is the escape hatch for a cell
+     * whose spglib operations are not the ones the user means — and the second
+     * is a no-op either way. A Γ-only run is not among them: its half-sphere
+     * basis keeps the point group, and its density is symmetrized. Asking the density
      * symmetrizer rather than re-deriving the conditions keeps the two from
      * drifting apart, which is what matters: ρ_ij and the grid density are two
      * halves of one charge density, and symmetrizing one without the other
@@ -468,20 +518,18 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
     /**
      * Restore to ρ_ij the symmetry the irreducible-wedge sum does not carry.
      *
-     * Before the damping step, so that what is compared against the previous
-     * iteration — and what `occupancy_residual_` measures — is the quantity the
-     * one-centre term is actually built from. Damping a symmetrized array
-     * towards a symmetrized one keeps it symmetric, a convex combination being
-     * an average of averages.
+     * Before the residual is measured and before the augmentation charge is
+     * built, so both see the quantity the one-centre term will be built from.
+     * The mixer keeps it symmetric: its step is a linear combination of
+     * symmetric arrays.
      *
      * Every array, per-spin and total together: they are the same numbers
      * summed differently, and symmetrization is linear, so averaging them
      * apart cannot make them disagree.
      *
-     * Needs no reduction of its own, for the reason the damping step below
-     * does not: the base has already pool- and band-reduced these arrays, so
-     * every rank runs the same arithmetic on the same values and lands on the
-     * same answer.
+     * Needs no reduction of its own: the base has already pool- and
+     * band-reduced these arrays, so every rank runs the same arithmetic on the
+     * same values and lands on the same answer.
      *
      * Not on a run reading ρ_ij from a checkpoint. There the occupations that
      * matter came from an SCF that already symmetrized them, and this pass's
@@ -490,20 +538,84 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
      * assert a symmetry the sampling does not have.
      */
     void symmetrize_projector_overlaps() {
-        if (!occupation_symmetrizer_.is_active() || !preloaded_one_center_occupations_.empty())
+        if (!occupation_symmetrizer_.is_active() || occupations_are_preloaded())
             return;
         occupation_symmetrizer_.symmetrize(crystal_structure(), projector_overlap_coefficients_);
         for (auto& per_spin : projector_overlap_coefficients_by_spin_)
             occupation_symmetrizer_.symmetrize(crystal_structure(), per_spin);
     }
 
-    /// Recompute the one-center energy and D from the occupancies just accumulated.
+    /**
+     * ‖ρ_ij^out − ρ_ij^in‖²: the largest of the per-spin values and the
+     * total's, or the unconverged sentinel while there is no input.
+     *
+     * Reduced to its maximum over k-point pools. ρ^out is the same on every
+     * rank, but ρ^in came out of the mixer, whose coefficients are built from
+     * each rank's own transforms of the density; FFTW plans are timed per
+     * rank, so pools can carry ρ^in differing in the last bits, and with it
+     * this residual. It gates the SCF exit, a branch every rank must take
+     * alike.
+     */
+    [[nodiscard]] Real residual_against_input_occupations() const {
+        const auto& output = projector_overlap_coefficients_by_spin_;
+        const auto& input = input_projector_overlaps_by_spin_;
+        if (input.empty() || input.size() != output.size())
+            return std::numeric_limits<Real>::max();
+        Real largest = 0.0;
+        std::vector<Real> total_difference;
+        for (size_t spin = 0; spin < output.size(); spin++) {
+            const auto& output_values = output[spin].raw();
+            const auto& input_values = input[spin].raw();
+            if (input_values.size() != output_values.size())
+                return std::numeric_limits<Real>::max();
+            total_difference.resize(output_values.size(), 0.0);
+            Real spin_residual = 0.0;
+            for (size_t index = 0; index < output_values.size(); index++) {
+                Real difference = output_values[index] - input_values[index];
+                spin_residual += difference * difference;
+                total_difference[index] += difference;
+            }
+            largest = std::max(largest, spin_residual);
+        }
+        Real total_residual = 0.0;
+        for (Real difference : total_difference)
+            total_residual += difference * difference;
+        largest = std::max(largest, total_residual);
+        execution_policy().reduce_scalar_max(largest);
+        return largest;
+    }
+
+    /// The per-spin occupancy arrays laid end to end, the shape the mixer takes.
+    [[nodiscard]] static std::vector<Real>
+    flatten_by_spin(const std::vector<Matrix<Real>>& occupations_by_spin) {
+        std::vector<Real> flattened;
+        for (const auto& per_spin : occupations_by_spin)
+            flattened.insert(flattened.end(), per_spin.raw().begin(), per_spin.raw().end());
+        return flattened;
+    }
+
+    /// The inverse of `flatten_by_spin`, into arrays already of the right shape.
+    static void unflatten_by_spin(const std::vector<Real>& flattened,
+                                  std::vector<Matrix<Real>>& occupations_by_spin) {
+        auto source = flattened.begin();
+        for (auto& per_spin : occupations_by_spin) {
+            auto& values = per_spin.raw();
+            std::copy(source, source + static_cast<std::ptrdiff_t>(values.size()), values.begin());
+            source += static_cast<std::ptrdiff_t>(values.size());
+        }
+    }
+
+    /**
+     * Rebuild the one-center energy and D from ρ_ij^in. Nothing to rebuild
+     * from before a run's first occupancies exist; the term the engine already
+     * holds stands until then.
+     */
     void refresh_one_center_terms() {
-        if (!one_center_terms_.is_active())
+        if (!one_center_terms_.is_active() || input_projector_overlaps_by_spin_.empty())
             return;
         std::vector<const Matrix<Real>*> coefficient_pointers_by_spin;
-        coefficient_pointers_by_spin.reserve(projector_overlap_coefficients_by_spin_.size());
-        for (const auto& per_spin : projector_overlap_coefficients_by_spin_)
+        coefficient_pointers_by_spin.reserve(input_projector_overlaps_by_spin_.size());
+        for (const auto& per_spin : input_projector_overlaps_by_spin_)
             coefficient_pointers_by_spin.push_back(&per_spin);
         one_center_terms_.update_by_spin(
             crystal_structure(), coefficient_pointers_by_spin, projector_overlap_row_capacity());
@@ -526,19 +638,11 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
         }
     }
 
-    /// Σ_a Σ_ij ρ_ij D^oc_ij, over the same channel indexing ρ_ij uses.
     /**
-     * −Σ (ρ^mix − ρ^out) · D^oc(ρ^mix), with D^oc as it now stands.
-     *
-     * Called after the refresh (or, for a run reading ρ_ij from a checkpoint,
-     * in place of it, where D^oc never moved and ρ^mix is what was preloaded).
+     * Σ_σ Σ_a Σ_ij ρ_ij D^oc_ij for the given occupancies, against the
+     * one-centre term as it currently stands, over the same channel indexing
+     * ρ_ij uses.
      */
-    void update_one_center_scf_correction() {
-        one_center_scf_correction_ =
-            contract_with_one_center_potential(output_projector_overlaps_by_spin_) -
-            contract_with_one_center_potential(projector_overlap_coefficients_by_spin_);
-    }
-
     [[nodiscard]] Real contract_with_one_center_potential(
         const std::vector<Matrix<Real>>& coefficients_by_spin) const {
         if (!one_center_terms_.is_active())

@@ -23,7 +23,7 @@
 #include "layer_0_core/types/init.hpp"
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/state/kohn_sham/planewave/norm_conserving/init.hpp"
 #include "layer_5_properties/stress_tensor/planewave/contributions.hpp"
 #include "layer_5_properties/stress_tensor/planewave/internal/exchange_correlation_gradient/init.hpp"
@@ -46,7 +46,8 @@ class GradientCorrectedExchangeCorrelationGradientStressCalculator
         , result_(result) {}
 
     void add_gradient_stress() override {
-        const XCFunctional& exchange_correlation_functional = (*scf_state_.exchange_correlation);
+        const PointwiseExchangeCorrelation& exchange_correlation_functional =
+            scf_state_.exchange_correlation->pointwise();
         if (scf_state_.number_of_spin_components() == 2) {
             compute_gga_gradient_stress_polarized(exchange_correlation_functional);
         } else {
@@ -74,8 +75,9 @@ class GradientCorrectedExchangeCorrelationGradientStressCalculator
         return gradient_r;
     }
 
-    void compute_gga_gradient_stress(const XCFunctional& exchange_correlation_functional,
-                                     const std::vector<Complex>& total_charge_density_g) {
+    void
+    compute_gga_gradient_stress(const PointwiseExchangeCorrelation& exchange_correlation_functional,
+                                const std::vector<Complex>& total_charge_density_g) {
         const int number_of_real_space_points = planewave_basis_.fft_rho().total_grid_points();
 
         std::vector<Real> gradient_x = compute_gradient_component(total_charge_density_g, 0);
@@ -134,13 +136,13 @@ class GradientCorrectedExchangeCorrelationGradientStressCalculator
      * weighting (2× same-spin, 1× cross-spin) used to build the polarized
      * XC potential's gradient term in EffectivePotentialCalculator — the
      * standard Nielsen-Martin GGA stress extended to two spin channels.
-     * The unpolarized path must not be called here: the XCFunctional
+     * The unpolarized path must not be called here: the PointwiseExchangeCorrelation
      * held by scf_state_ is configured XC_POLARIZED for LSDA, and libxc's
      * unpolarized entry points write 2× the buffer size that call expects,
      * which is a heap-buffer-overflow (this is what used to crash here).
      */
-    void
-    compute_gga_gradient_stress_polarized(const XCFunctional& exchange_correlation_functional) {
+    void compute_gga_gradient_stress_polarized(
+        const PointwiseExchangeCorrelation& exchange_correlation_functional) {
         const int number_of_real_space_points = planewave_basis_.fft_rho().total_grid_points();
         const int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
 

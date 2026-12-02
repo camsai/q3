@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/init.hpp"
 
 namespace q3 {
@@ -22,7 +22,7 @@ class LocalDensityExchangeCorrelationPotentialCalculator
     : public ExchangeCorrelationPotentialCalculator {
   public:
     explicit LocalDensityExchangeCorrelationPotentialCalculator(
-        const XCFunctional& exchange_correlation)
+        const PointwiseExchangeCorrelation& exchange_correlation)
         : exchange_correlation_(exchange_correlation) {}
 
     void
@@ -51,7 +51,7 @@ class LocalDensityExchangeCorrelationPotentialCalculator
     }
 
   private:
-    const XCFunctional& exchange_correlation_;
+    const PointwiseExchangeCorrelation& exchange_correlation_;
 };
 
 } // namespace q3

@@ -41,6 +41,9 @@ class BroydenMixer : public ReciprocalSpaceMixer {
     explicit BroydenMixer(Real mixing_parameter = 0.7, int history_depth = 8)
         : ReciprocalSpaceMixer(mixing_parameter, history_depth) {}
 
+    /// Keeps the density-only overload visible beside the override below.
+    using ReciprocalSpaceMixer::mix_in_reciprocal_space;
+
     /**
      * Perform one mixing step in G-space.
      *
@@ -60,10 +63,20 @@ class BroydenMixer : public ReciprocalSpaceMixer {
      * out of the Broyden subspace, not just out of the final search direction:
      * the stored history lives entirely in preconditioned space. The pairs are
      * stored raw, with no normalization -- see the storage site below.
+     *
+     * An auxiliary vector is one more block of the same state: its residual and
+     * its input differences are stored in the same history entries, enter the
+     * inner product with the weight it carries, and are corrected by the same
+     * γ_i. It is never preconditioned -- the preconditioner screens the
+     * Coulomb response of the charge, which it does not have. The density's
+     * smooth/hard split does not reach it either: all of it is in the Broyden
+     * subspace.
      */
     void mix_in_reciprocal_space(std::vector<std::vector<Complex>>& rho_in_g,
                                  const std::vector<std::vector<Complex>>& rho_out_g,
-                                 int number_of_spin_components) override {
+                                 int number_of_spin_components,
+                                 AuxiliaryMixingVector& auxiliary) override {
+        require_matching_auxiliary_sides(auxiliary);
         iteration_counter_++;
 
         int number_of_spin = static_cast<int>(rho_in_g.size());
@@ -88,6 +101,9 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                     rho_out_g[spin_index][g_index] - rho_in_g[spin_index][g_index];
             }
         }
+        raw_residual.auxiliary.resize(auxiliary.input.size());
+        for (size_t index = 0; index < auxiliary.input.size(); index++)
+            raw_residual.auxiliary[index] = auxiliary.output[index] - auxiliary.input[index];
 
         /**
          * Residual norm ⟨F|F⟩ in the shared two-channel metric, restricted to the
@@ -97,9 +113,30 @@ class BroydenMixer : public ReciprocalSpaceMixer {
          * PlanewaveKohnShamSCFIterator::compute_local_residual_between). The two use
          * the same metric and the same G range, so they are comparable.
          */
-        Real residual_norm = compute_metric_dot_product(
-            raw_residual.data, raw_residual.data, number_of_spin, smooth_g_vector_count);
+        Real residual_norm =
+            compute_metric_dot_product(
+                raw_residual.data, raw_residual.data, number_of_spin, smooth_g_vector_count) +
+            weighted_auxiliary_residual_norm(auxiliary);
         last_residual_norm_ = residual_norm;
+
+        /**
+         * A history built with an auxiliary vector of another length -- none,
+         * the first time one is passed -- has no entries to pair with this one,
+         * and one built under another weight has its stored metric-scaled
+         * copies in the wrong metric. Either way it is dropped and the history
+         * starts here.
+         */
+        if (has_previous_ && (previous_input_.auxiliary.size() != auxiliary.input.size() ||
+                              history_auxiliary_metric_weight_ != auxiliary.metric_weight)) {
+            log::info("  Broyden mixer: auxiliary vector changed (length {} -> {}, weight "
+                      "{:.3e} -> {:.3e}), restarting history",
+                      previous_input_.auxiliary.size(),
+                      auxiliary.input.size(),
+                      history_auxiliary_metric_weight_,
+                      auxiliary.metric_weight);
+            restart_history(-1.0);
+        }
+        history_auxiliary_metric_weight_ = auxiliary.metric_weight;
 
         // Track best residual for restart detection.
         if (residual_norm < best_residual_norm_ || best_residual_norm_ < 0.0) {
@@ -124,13 +161,7 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                       residual_norm,
                       best_residual_norm_,
                       stagnation_counter_);
-            delta_residuals_.clear();
-            delta_inputs_.clear();
-            metric_scaled_delta_residuals_.clear();
-            has_previous_ = false;
-            iteration_counter_ = 1;
-            best_residual_norm_ = residual_norm;
-            stagnation_counter_ = 0;
+            restart_history(residual_norm);
         }
 
         /**
@@ -156,11 +187,13 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                 preconditioner_->apply(preconditioned_residual.data[spin_index]);
             }
         }
+        preconditioned_residual.auxiliary = raw_residual.auxiliary;
 
         Real preconditioned_residual_norm = compute_metric_dot_product(preconditioned_residual.data,
                                                                        preconditioned_residual.data,
                                                                        number_of_spin,
-                                                                       smooth_g_vector_count);
+                                                                       smooth_g_vector_count) +
+                                            weighted_auxiliary_residual_norm(auxiliary);
 
         auto log_diagnostics = [&](int number_of_history_entries) {
             log::debug("     Broyden diagnostics: raw_dr2={:.8e} preconditioned_dr2={:.8e} "
@@ -188,6 +221,15 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                     delta_input_new.data[spin_index][g_index] =
                         previous_input_.data[spin_index][g_index] - rho_in_g[spin_index][g_index];
                 }
+            }
+            delta_residual_new.auxiliary.resize(auxiliary.input.size());
+            delta_input_new.auxiliary.resize(auxiliary.input.size());
+            for (size_t index = 0; index < auxiliary.input.size(); index++) {
+                delta_residual_new.auxiliary[index] =
+                    previous_preconditioned_residual_.auxiliary[index] -
+                    preconditioned_residual.auxiliary[index];
+                delta_input_new.auxiliary[index] =
+                    previous_input_.auxiliary[index] - auxiliary.input[index];
             }
 
             /**
@@ -237,7 +279,15 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                 previous_input_.data[spin_index][g_index] = rho_in_g[spin_index][g_index];
             }
         }
+        previous_preconditioned_residual_.auxiliary = preconditioned_residual.auxiliary;
+        previous_input_.auxiliary = auxiliary.input;
         has_previous_ = true;
+
+        /**
+         * The auxiliary vector's counterpart of rho_in_g, which the steps below
+         * correct in place; written back to `auxiliary.output` at the end.
+         */
+        std::vector<Real> mixed_auxiliary = auxiliary.input;
 
         // If we have history, do the Broyden update (smooth G-vectors only)
         if (iterations_used > 0 && !delta_residuals_.empty()) {
@@ -266,6 +316,21 @@ class BroydenMixer : public ReciprocalSpaceMixer {
             }
             // One reduction for the whole matrix: each entry is so far this rank's part.
             reduce_reciprocal_space_sums(gram_matrix);
+            /**
+             * The auxiliary block is added after the reduction, not before: every rank
+             * holds all of it, so a term summed over ranks would count once per rank.
+             */
+            for (int history_row = 0; history_row < actual_history; history_row++) {
+                for (int history_column = history_row; history_column < actual_history;
+                     history_column++) {
+                    Real auxiliary_dot =
+                        auxiliary_dot_product(metric_scaled_delta_residuals_[history_row],
+                                              delta_residuals_[history_column]);
+                    gram_matrix[history_row + history_column * actual_history] += auxiliary_dot;
+                    if (history_column != history_row)
+                        gram_matrix[history_column + history_row * actual_history] += auxiliary_dot;
+                }
+            }
 
             /**
              * No diagonal regularization: the Gram matrix is inverted as built, with no w0²
@@ -296,8 +361,12 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                     &info);
             if (info != 0) {
                 log::warn("Broyden mixing: DSYTRF failed (info={}), falling back to linear", info);
-                apply_linear_mixing(
-                    rho_in_g, preconditioned_residual, number_of_spin, number_of_g_vectors);
+                apply_linear_mixing(rho_in_g,
+                                    preconditioned_residual,
+                                    number_of_spin,
+                                    number_of_g_vectors,
+                                    mixed_auxiliary);
+                auxiliary.output = std::move(mixed_auxiliary);
                 log_diagnostics(actual_history);
                 return;
             }
@@ -311,8 +380,12 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                     &info);
             if (info != 0) {
                 log::warn("Broyden mixing: DSYTRI failed (info={}), falling back to linear", info);
-                apply_linear_mixing(
-                    rho_in_g, preconditioned_residual, number_of_spin, number_of_g_vectors);
+                apply_linear_mixing(rho_in_g,
+                                    preconditioned_residual,
+                                    number_of_spin,
+                                    number_of_g_vectors,
+                                    mixed_auxiliary);
+                auxiliary.output = std::move(mixed_auxiliary);
                 log_diagnostics(actual_history);
                 return;
             }
@@ -342,6 +415,11 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                                                   number_of_spin_components);
             }
             reduce_reciprocal_space_sums(projection);
+            // The auxiliary block, held whole on every rank, joins after the reduction.
+            for (int history_index = 0; history_index < actual_history; history_index++) {
+                projection[history_index] += auxiliary_dot_product(
+                    metric_scaled_delta_residuals_[history_index], preconditioned_residual);
+            }
 
             /**
              * Apply the Broyden update over the smooth G-vectors only. On a dual grid the
@@ -376,6 +454,13 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                                  preconditioned_residual.data[spin_index].data(),
                                  &unit_stride);
                 }
+                const auto& delta_input_auxiliary = delta_inputs_[history_index].auxiliary;
+                const auto& delta_residual_auxiliary = delta_residuals_[history_index].auxiliary;
+                for (size_t index = 0; index < mixed_auxiliary.size(); index++) {
+                    mixed_auxiliary[index] -= gamma * delta_input_auxiliary[index];
+                    preconditioned_residual.auxiliary[index] -=
+                        gamma * delta_residual_auxiliary[index];
+                }
             }
         }
 
@@ -386,8 +471,12 @@ class BroydenMixer : public ReciprocalSpaceMixer {
          * this call to smooth_g_vector_count prevents double-application of linear mixing
          * to hard G.
          */
-        apply_linear_mixing(
-            rho_in_g, preconditioned_residual, number_of_spin, smooth_g_vector_count);
+        apply_linear_mixing(rho_in_g,
+                            preconditioned_residual,
+                            number_of_spin,
+                            smooth_g_vector_count,
+                            mixed_auxiliary);
+        auxiliary.output = std::move(mixed_auxiliary);
         log_diagnostics(static_cast<int>(delta_residuals_.size()));
     }
 
@@ -408,14 +497,40 @@ class BroydenMixer : public ReciprocalSpaceMixer {
   private:
     int iteration_counter_{0};
 
+    /**
+     * One state of the mixed quantity: the density's (total, magnetization)
+     * channels over G, and the auxiliary vector, empty when there is none.
+     */
     struct MixingRecord {
         std::vector<std::vector<Complex>> data;
+        std::vector<Real> auxiliary;
     };
 
+    /**
+     * Drop the history and count this call as the first of a new one, with
+     * later residuals measured against `best_residual_norm` (−1: none yet).
+     */
+    void restart_history(Real best_residual_norm) {
+        delta_residuals_.clear();
+        delta_inputs_.clear();
+        metric_scaled_delta_residuals_.clear();
+        has_previous_ = false;
+        iteration_counter_ = 1;
+        best_residual_norm_ = best_residual_norm;
+        stagnation_counter_ = 0;
+    }
+
+    /**
+     * ρ_new = ρ_in + α F over the density's active G range, and the same step
+     * for the auxiliary vector, all of which is in range.
+     */
     void apply_linear_mixing(std::vector<std::vector<Complex>>& rho_in_g,
                              const MixingRecord& residual,
                              int number_of_spin,
-                             int number_of_g_vectors) {
+                             int number_of_g_vectors,
+                             std::vector<Real>& mixed_auxiliary) {
+        for (size_t index = 0; index < mixed_auxiliary.size(); index++)
+            mixed_auxiliary[index] += mixing_parameter_ * residual.auxiliary[index];
         const int unit_stride = 1;
         Complex alpha(mixing_parameter_, 0.0);
         for (int spin_index = 0; spin_index < number_of_spin; spin_index++) {
@@ -474,7 +589,8 @@ class BroydenMixer : public ReciprocalSpaceMixer {
      * numerical precision -- see this branch's regression tests for the tolerance this
      * is validated to. Charge-channel entries below first_nonzero_g_index_ are zeroed
      * (not skipped), which contributes exact 0.0 terms to the subsequent dot-product sum,
-     * matching the ranged sum used elsewhere in this file.
+     * matching the ranged sum used elsewhere in this file. The auxiliary block is
+     * scaled by its flat weight, so a zero weight makes its every term an exact 0.0.
      */
     MixingRecord
     build_metric_scaled_copy(const MixingRecord& record, int number_of_spin, int g_count) const {
@@ -487,6 +603,9 @@ class BroydenMixer : public ReciprocalSpaceMixer {
                     metric_scale_factor(spin_index, g_index) * record.data[spin_index][g_index];
             }
         }
+        scaled.auxiliary.resize(record.auxiliary.size());
+        for (size_t index = 0; index < record.auxiliary.size(); index++)
+            scaled.auxiliary[index] = history_auxiliary_metric_weight_ * record.auxiliary[index];
         return scaled;
     }
 
@@ -512,11 +631,24 @@ class BroydenMixer : public ReciprocalSpaceMixer {
         return result;
     }
 
+    /**
+     * The auxiliary block's term of ⟨scaled_a | raw_b⟩. Whole on every rank, unlike the
+     * reciprocal-space part, so it is added to a product after that part has been reduced.
+     */
+    static Real auxiliary_dot_product(const MixingRecord& scaled_a, const MixingRecord& raw_b) {
+        Real result = 0.0;
+        for (size_t index = 0; index < scaled_a.auxiliary.size(); index++)
+            result += scaled_a.auxiliary[index] * raw_b.auxiliary[index];
+        return result;
+    }
+
     std::vector<MixingRecord> delta_residuals_;
     std::vector<MixingRecord> delta_inputs_;
     std::vector<MixingRecord> metric_scaled_delta_residuals_;
     MixingRecord previous_preconditioned_residual_;
     MixingRecord previous_input_;
+    /// The auxiliary vector's weight the stored history was scaled with.
+    Real history_auxiliary_metric_weight_{0.0};
     bool has_previous_{false};
     Real best_residual_norm_{-1.0};
     int stagnation_counter_{0};

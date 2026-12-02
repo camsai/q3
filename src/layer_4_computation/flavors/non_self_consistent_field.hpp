@@ -3,12 +3,18 @@
 /**
  * NonSelfConsistentFieldFlavor — NSCF calculation flavor.
  *
- * Runs a single-pass diagonalization at a user-specified list of k-points.
- * Requires a v2 checkpoint from a prior SCF calculation to load V_eff.
+ * Runs a single-pass diagonalization at a user-specified set of k-points:
+ * an explicit `kpoints_list`, taken as written, or a Monkhorst-Pack grid
+ * (`method.scf.kgrid`, QE `K_POINTS automatic`), reduced to its irreducible
+ * wedge by the crystal's symmetry exactly as the SCF's grid is, unless
+ * `disable_symmetry` keeps every point. The NSCF grid is usually much denser
+ * than the SCF's, so the reduction saves a point group's worth of
+ * diagonalizations. Requires a v2 checkpoint from a prior SCF calculation to
+ * load V_eff.
  *
  * Workflow:
  *   1. Load effective potential V_eff from <prefix>.save/effective-potential.q3cp.
- *   2. Construct an iterator with the explicit kpoints_list from InputData.
+ *   2. Construct an iterator with the k-point set from InputData.
  *   3. Inject V_eff via load_effective_potential() (bypasses SCF reconstruction).
  *   4. Set maximum_iterations = 1 so the iterator performs a single diagonalization.
  *   5. Run the iterator.
@@ -44,6 +50,7 @@
 #include "layer_4_computation/iterator/factory.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/execution/kpoint_states.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/factory.hpp"
 #include "layer_5_properties/projections/planewave/init.hpp"
 
 namespace q3 {
@@ -64,6 +71,64 @@ inline int non_self_consistent_field_davidson_basis_expansion_factor(int factor,
                     constants::non_self_consistent_field_minimum_davidson_basis_expansion_factor);
 }
 
+/**
+ * Refuse a non-self-consistent k-point set the run cannot honour.
+ *
+ * An explicit `kpoints_list` is always honoured as written. Without one the
+ * run needs a Monkhorst-Pack grid the input actually stated: the 1x1x1 default
+ * would otherwise turn a forgotten k-point set into a Γ-only result.
+ *
+ * A grid is reduced to its irreducible wedge unless `disable_symmetry` is set,
+ * and two consumers of the bands cannot take a wedge:
+ *   - the atomic-orbital projections are per atom and per m, and a rotation
+ *     carries them onto other atoms and other m, so a wedge weighted by orbit
+ *     size gives per-atom PDOS and Löwdin charges for a different structure
+ *     (only their sum over equivalent atoms would survive);
+ *   - the interpolation record builds k+b overlaps on the full grid.
+ * Both are refused rather than computed from the wedge.
+ */
+inline void validate_non_self_consistent_field_kpoints(const InputData& input) {
+    if (!input.kpoints_list.empty()) {
+        return;
+    }
+    if (!input.kpoint_grid_set_by_input) {
+        throw std::runtime_error(
+            "NonSelfConsistentFieldFlavor: calculation type 'non_self_consistent_field' needs "
+            "its k-points: an explicit 'control.kpoints_list', or a Monkhorst-Pack grid "
+            "('method.scf.kgrid.dimensions', QE 'K_POINTS automatic').");
+    }
+    if (input.disable_symmetry) {
+        return;
+    }
+    if (input.compute_projections || input.interpolation.requested()) {
+        throw std::runtime_error(
+            "NonSelfConsistentFieldFlavor: " +
+            std::string(input.compute_projections ? "'control.compute_projections'"
+                                                  : "'control.interpolation'") +
+            " needs the full k-point grid, and this grid would be reduced to its irreducible "
+            "wedge by symmetry. Set 'control.disable_symmetry: true' (QE 'nosym = .true.') to "
+            "keep every point of the grid.");
+    }
+}
+
+/// One log line naming the k-point set a non-self-consistent pass diagonalizes at.
+inline void log_non_self_consistent_field_kpoints(const InputData& input) {
+    if (!input.kpoints_list.empty()) {
+        log::info("     NSCF: diagonalizing at {} explicit k-points",
+                  static_cast<int>(input.kpoints_list.size()));
+        return;
+    }
+    log::info("     NSCF: diagonalizing on the {}x{}x{} grid shifted {}{}{}, {}",
+              input.kpoint_grid_dimension_1,
+              input.kpoint_grid_dimension_2,
+              input.kpoint_grid_dimension_3,
+              input.kpoint_grid_shift_1,
+              input.kpoint_grid_shift_2,
+              input.kpoint_grid_shift_3,
+              input.disable_symmetry ? "every point (symmetry disabled)"
+                                     : "reduced to its irreducible wedge by symmetry");
+}
+
 class NonSelfConsistentFieldFlavor : public Flavor {
   public:
     /**
@@ -75,11 +140,7 @@ class NonSelfConsistentFieldFlavor : public Flavor {
 
   protected:
     generated::Results run_calculation(const InputData& input) override {
-        if (input.kpoints_list.empty()) {
-            throw std::runtime_error(
-                "NonSelfConsistentFieldFlavor: 'kpoints_list' is required in the input "
-                "for calculation type 'non_self_consistent_field'.");
-        }
+        validate_non_self_consistent_field_kpoints(input);
 
         const std::string save_directory = input.output_directory + "/" + input.prefix + ".save";
         const std::string effective_potential_checkpoint_path =
@@ -108,11 +169,13 @@ class NonSelfConsistentFieldFlavor : public Flavor {
 
         log::info("     NSCF: loaded effective potential from '{}'",
                   effective_potential_checkpoint_path);
-        log::info("     NSCF: diagonalizing at {} explicit k-points",
-                  static_cast<int>(input.kpoints_list.size()));
+        log_non_self_consistent_field_kpoints(input);
 
         /**
-         * ─── Step 2: Build iterator with explicit k-points ────────────────────
+         * ─── Step 2: Build iterator with the k-point set ──────────────────────
+         * build_global_kpoint_grid_from_input() takes an explicit list as
+         * written and reduces a grid by symmetry unless disable_symmetry is set,
+         * the same path the SCF's grid takes.
          * Set maximum_iterations = 1 so the base iterate() loop runs exactly once
          * (performs initialization + one diagonalization pass).
          */
@@ -166,7 +229,7 @@ class NonSelfConsistentFieldFlavor : public Flavor {
                 "non-self-consistent run needs one rank per pool: it loads the SCF's "
                 "potential whole onto every rank, which ranks splitting the density grid "
                 "cannot take. Run it with --pools equal to the rank count (at most the number "
-                "of k-points listed), or with fewer ranks.");
+                "of k-points, after any symmetry reduction), or with fewer ranks.");
         }
 
         /**
@@ -201,6 +264,34 @@ class NonSelfConsistentFieldFlavor : public Flavor {
             planewave_iterator->load_one_center_occupations(
                 effective_potential_snapshot.one_center_occupations);
         }
+
+        /**
+         * ─── Step 3a′: Hand over τ and v_τ ────────────────────────────────────
+         * A functional that reads the kinetic energy density puts part of its
+         * potential in the Hamiltonian as −½∇·(v_τ∇ψ), which V_eff does not
+         * hold. Without the saved v_τ every band would come from a different
+         * Hamiltonian than the SCF converged in -- silently, since nothing else
+         * changes -- so this pass's τ source is the checkpoint's, in place of
+         * the one the run would build from its own orbitals: the saved fields,
+         * or, when the checkpoint has no v_τ, a source that refuses a
+         * functional that reads τ before its first solve (see
+         * create_checkpoint_planewave_kinetic_energy_density_source()).
+         * The mismatch is refused the other way round too, at the same point:
+         * a checkpoint that carries v_τ was converged with that term, and a
+         * functional that does not read τ would solve without it, so the
+         * saved source refuses to be dropped for the null one (0.7 Ry on
+         * silicon's bands before it did). Only a functional that does not
+         * read τ, on a checkpoint without v_τ, gets the null source. The
+         * saved fields must also have V_eff's spin channels and grid points,
+         * or the checkpoint is refused as malformed.
+         */
+        planewave_iterator->set_kinetic_energy_density_source(
+            create_checkpoint_planewave_kinetic_energy_density_source(
+                effective_potential_snapshot.kinetic_energy_density_real,
+                effective_potential_snapshot.kinetic_potential_real,
+                effective_potential_snapshot.effective_potential_real,
+                planewave_iterator->crystal_structure(),
+                planewave_iterator->planewave_basis()));
 
         /**
          * ─── Step 3b: Set tight diagonalization tolerance ─────────────────────
@@ -242,7 +333,16 @@ class NonSelfConsistentFieldFlavor : public Flavor {
          * mixing. pw2bgw draws the same line: `write_rhog` writes QE's *saved*
          * charge density, and recomputing it from the bands is a separate opt-in
          * diagnostic (`calc_rhog`, reached only via `rhog_nvmin`/`rhog_nvmax`).
+         *
+         * The exported V_xc is a local potential, and is the whole
+         * exchange-correlation operator only for a functional that does not read
+         * the kinetic energy density: the format is asked first, and refuses
+         * otherwise (the Null exporter of a run that exports nothing accepts).
          */
+        require_exchange_correlation_the_mean_field_export_can_hold(
+            input,
+            planewave_iterator->exchange_correlation().name(),
+            planewave_iterator->exchange_correlation_operator_beyond_local_potential());
         auto mean_field_state = planewave_iterator->result();
         if (effective_potential_snapshot.charge_density_real.empty())
             throw std::runtime_error(

@@ -30,6 +30,9 @@ extract_band_structure(results, kpoints, kpath_distances)
 extract_dos(results, *, energy_min, energy_max, energy_steps, broadening)
     Compute a Gaussian-broadened DOS from the eigenvalues in *results*.
 
+density_of_states_record(density_of_states)
+    ESSE's ``density_of_states`` record of an :func:`extract_dos` curve, in eV.
+
 extract_lowdin_charges(results)
     Compute per-orbital Löwdin population charges from NSCF orbital
     projections.
@@ -151,6 +154,12 @@ def extract_stress(results: Results) -> list[list[float]]:
     return [[float(component) for component in row.root] for row in stress.value]
 
 
+def incomplete_derivative_reason(results: Results, quantity: str) -> str | None:
+    """Why Q3 reports `quantity` ("forces" or "stress") as incomplete, or None when it does not."""
+    incomplete = results.runtime_log.incomplete if results.runtime_log else None
+    return getattr(incomplete, quantity, None)
+
+
 def raise_if_derivative_incomplete(results: Results, properties) -> None:
     """Refuse a force or stress that Q3 has reported as incomplete.
 
@@ -177,9 +186,8 @@ def raise_if_derivative_incomplete(results: Results, properties) -> None:
     IncompleteDerivativeError
         If a requested derivative is flagged incomplete.
     """
-    incomplete = results.runtime_log.incomplete if results.runtime_log else None
     for quantity in ("forces", "stress"):
-        reason = getattr(incomplete, quantity, None)
+        reason = incomplete_derivative_reason(results, quantity)
         if quantity in properties and reason is not None:
             raise IncompleteDerivativeError(
                 f"Q3 reports its {quantity} are incomplete for this system, so a calculation "
@@ -375,6 +383,27 @@ def extract_dos(
         "energies_ry": energies.tolist(),
         "dos": dos.tolist(),
         "fermi_energy_ry": fermi_energy_ry,
+    }
+
+
+def density_of_states_record(density_of_states: dict) -> dict:
+    """ESSE's ``density_of_states`` record of an :func:`extract_dos` curve, in eV.
+
+    The shape ``q3_utility interpolate`` writes its own density of states in,
+    converted from the curve's Ry to eV, the unit the platform plots a density
+    of states in: ``xDataArray`` the energy grid in eV, ``yDataSeries`` one
+    series, the total density of states per eV per cell with spin included
+    (divided by the factor the energies are multiplied by, so its integral,
+    the number of states, is unchanged). ``legend`` is empty: the one series
+    is the total, and ESSE's legend describes projections.
+    """
+    return {
+        "name": "density_of_states",
+        "xAxis": {"label": "energy", "units": "eV"},
+        "yAxis": {"label": "density of states", "units": "states/eV/unitcell"},
+        "xDataArray": [energy * _RY_TO_EV for energy in density_of_states["energies_ry"]],
+        "yDataSeries": [[value / _RY_TO_EV for value in density_of_states["dos"]]],
+        "legend": [],
     }
 
 

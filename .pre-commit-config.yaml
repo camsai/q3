@@ -180,7 +180,12 @@ repos:
         # pre-commit cannot read pyproject.toml, so the pins are repeated here;
         # tests/python/test_pyproject_pins.py fails when they differ.
         additional_dependencies:
-          [jinja2==3.1.6, jsonref==1.1.0, pyyaml==6.0.3, mat3ra-esse==2026.10.31.post1]
+          [
+            jinja2==3.1.6,
+            jsonref==1.1.0,
+            pyyaml==6.0.3,
+            "mat3ra-esse @ git+https://github.com/mat3ra/esse@f370eb74de781cce2e8e9eae29c40a9511d276b2"
+          ]
         entry: python scripts/repo/generate_cpp_from_schemas.py --check
         pass_filenames: false
         always_run: true
@@ -196,7 +201,7 @@ repos:
             black==26.10.1,
             isort==6.1.0,
             pyyaml==6.0.3,
-            mat3ra-esse==2026.10.31.post1
+            "mat3ra-esse==2026.11.26.post0"
           ]
         entry: python scripts/repo/generate_python_from_schemas.py --check
         pass_filenames: false

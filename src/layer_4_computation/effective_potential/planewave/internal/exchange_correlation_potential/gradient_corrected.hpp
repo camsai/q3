@@ -22,8 +22,9 @@
 
 #include "layer_0_core/types/init.hpp"
 #include "layer_1_structure/crystal/crystal.hpp"
+#include "layer_3_representation/basis/planewave/density_gradient_operator.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/init.hpp"
 
 namespace q3 {
@@ -34,10 +35,10 @@ class GradientCorrectedExchangeCorrelationPotentialCalculator
     GradientCorrectedExchangeCorrelationPotentialCalculator(
         const PlanewaveBasis& planewave_basis,
         const Crystal& crystal_structure,
-        const XCFunctional& exchange_correlation)
+        const PointwiseExchangeCorrelation& exchange_correlation)
         : planewave_basis_(planewave_basis)
-        , crystal_structure_(crystal_structure)
-        , exchange_correlation_(exchange_correlation) {}
+        , exchange_correlation_(exchange_correlation)
+        , density_gradient_operator_(planewave_basis, crystal_structure) {}
 
     void
     evaluate_unpolarized(const std::vector<Real>& exchange_correlation_density,
@@ -171,24 +172,8 @@ class GradientCorrectedExchangeCorrelationPotentialCalculator
                                   std::vector<Real>& gradient_x,
                                   std::vector<Real>& gradient_y,
                                   std::vector<Real>& gradient_z) const {
-        // density_g is compact (this rank's G-vectors, in the basis' local layout).
-        const LocalDensityGLayout& layout = planewave_basis_.local_density_g_layout();
-        Real two_pi_over_lattice_parameter = crystal_structure_.two_pi_over_lattice_parameter();
-        std::vector<Complex> gradient_gx(static_cast<std::size_t>(layout.size()));
-        std::vector<Complex> gradient_gy(static_cast<std::size_t>(layout.size()));
-        std::vector<Complex> gradient_gz(static_cast<std::size_t>(layout.size()));
-        for (int entry = 0; entry < layout.size(); ++entry) {
-            Complex imaginary_rho_g = Complex(0.0, 1.0) * density_g[entry];
-            Vector3D g_cartesian =
-                planewave_basis_.g_vectors()[layout.global_g_indices()[entry]].g_cart *
-                two_pi_over_lattice_parameter;
-            gradient_gx[entry] = imaginary_rho_g * g_cartesian.x;
-            gradient_gy[entry] = imaginary_rho_g * g_cartesian.y;
-            gradient_gz[entry] = imaginary_rho_g * g_cartesian.z;
-        }
-        planewave_basis_.rho_compact_g_to_r(gradient_gx, gradient_x);
-        planewave_basis_.rho_compact_g_to_r(gradient_gy, gradient_y);
-        planewave_basis_.rho_compact_g_to_r(gradient_gz, gradient_z);
+        density_gradient_operator_.compute_density_gradient(
+            density_g, gradient_x, gradient_y, gradient_z);
     }
 
     /// Subtract the divergence of the gradient-correction vector field from the potential.
@@ -196,37 +181,13 @@ class GradientCorrectedExchangeCorrelationPotentialCalculator
                                       const std::vector<Real>& field_y,
                                       const std::vector<Real>& field_z,
                                       std::vector<Real>& potential) const {
-        // Forward, multiply by iG, back: every step is local to this rank's G-vectors.
-        const LocalDensityGLayout& layout = planewave_basis_.local_density_g_layout();
-        int local_grid_points = planewave_basis_.fft_rho().local_grid_points();
-        Real two_pi_over_lattice_parameter = crystal_structure_.two_pi_over_lattice_parameter();
-
-        std::vector<Complex> field_gx;
-        std::vector<Complex> field_gy;
-        std::vector<Complex> field_gz;
-        planewave_basis_.rho_r_to_compact_g(field_x, field_gx);
-        planewave_basis_.rho_r_to_compact_g(field_y, field_gy);
-        planewave_basis_.rho_r_to_compact_g(field_z, field_gz);
-
-        std::vector<Complex> divergence_g(static_cast<std::size_t>(layout.size()));
-        for (int entry = 0; entry < layout.size(); ++entry) {
-            Vector3D g_cartesian =
-                planewave_basis_.g_vectors()[layout.global_g_indices()[entry]].g_cart *
-                two_pi_over_lattice_parameter;
-            divergence_g[entry] = Complex(0.0, 1.0) * (g_cartesian.x * field_gx[entry] +
-                                                       g_cartesian.y * field_gy[entry] +
-                                                       g_cartesian.z * field_gz[entry]);
-        }
-        std::vector<Real> divergence_real;
-        planewave_basis_.rho_compact_g_to_r(divergence_g, divergence_real);
-        for (int grid_index = 0; grid_index < local_grid_points; ++grid_index) {
-            potential[grid_index] -= divergence_real[grid_index];
-        }
+        density_gradient_operator_.subtract_gradient_divergence(
+            field_x, field_y, field_z, potential);
     }
 
     const PlanewaveBasis& planewave_basis_;
-    const Crystal& crystal_structure_;
-    const XCFunctional& exchange_correlation_;
+    const PointwiseExchangeCorrelation& exchange_correlation_;
+    PlanewaveDensityGradientOperator density_gradient_operator_;
 };
 
 } // namespace q3

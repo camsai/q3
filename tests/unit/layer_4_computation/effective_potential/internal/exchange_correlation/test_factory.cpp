@@ -25,7 +25,7 @@ TEST_P(XCFactoryParameterized, CreateReturnsNonNullWithCorrectGradientFlag) {
     auto functional =
         XCFunctionalFactory::create(test_case.functional_name, test_case.number_of_spin_components);
     ASSERT_NE(functional, nullptr);
-    EXPECT_EQ(functional->requires_density_gradient(), test_case.expects_gradient);
+    EXPECT_EQ(functional->pointwise().requires_density_gradient(), test_case.expects_gradient);
 }
 
 INSTANTIATE_TEST_SUITE_P(NamedFunctionals,

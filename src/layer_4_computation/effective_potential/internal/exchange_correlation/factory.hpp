@@ -3,28 +3,35 @@
 /**
  * XCFunctionalFactory — creates XC functional instances from string names.
  *
- * Maps common names (PZ, PBE, PBEsol, BLYP, revPBE, RPBE) to LibXC functional
- * ids, and also supports "libxc:X:C" -- where each half is either a LibXC id or
- * the name LibXC knows the functional by -- and the QE LibXC format
- * "XC-000I-000I-101L-130L". Every form is matched case-insensitively.
+ * Maps common names (PZ, PBE, PBEsol, BLYP, revPBE, RPBE, and the meta-GGAs
+ * r2SCAN, SCAN and TPSS) to LibXC functional ids, and also supports "libxc:X:C"
+ * -- where each half is either a LibXC id or the name LibXC knows the functional
+ * by -- and the QE LibXC format "XC-000I-000I-101L-130L". Every form is matched
+ * case-insensitively.
  */
 
 #include <cctype>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <xc.h>
 #include <xc_funcs.h>
 
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/libxc.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/registry.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/registry/request.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/libxc.hpp"
 
 namespace q3 {
 
 /**
  * Factory for XC functionals.
- * Supports: "PZ", "LDA", "PBE", "PBEsol", "BLYP", "revPBE", "RPBE",
- * "libxc:X:C" (ids or LibXC names), or QE's "XC-iii-jjj-kkk-lll" form.
+ * Supports: "PZ", "LDA", "PBE", "PBEsol", "BLYP", "revPBE", "RPBE", the
+ * meta-GGAs "r2SCAN", "SCAN" and "TPSS", "libxc:X:C" (ids or LibXC names), or
+ * QE's "XC-iii-jjj-kkk-lll" form.
  */
 class XCFunctionalFactory {
   public:
@@ -45,6 +52,36 @@ class XCFunctionalFactory {
          * anyone happened to try.
          */
         const std::string lowered = to_lower(name);
+
+        /**
+         * A functional an add-on registered answers first, by the part of the
+         * name before the first ':'; the rest is handed to it untouched. No
+         * entry answering leaves the name to the LibXC forms below.
+         */
+        const std::size_t argument_separator = lowered.find(':');
+        const RegisteredExchangeCorrelationFunctional* registered =
+            exchange_correlation_functional_registry().find(lowered.substr(0, argument_separator));
+        if (registered != nullptr) {
+            ExchangeCorrelationFunctionalRequest request;
+            if (argument_separator != std::string::npos) {
+                request.arguments = name.substr(argument_separator + 1);
+            }
+            request.number_of_spin_components = number_of_spin_components;
+            return registered->create(request);
+        }
+
+        /**
+         * A meta-GGA reads the kinetic energy density as well, so it is a class
+         * of its own rather than a pair XC_LibXC evaluates point by point.
+         */
+        const auto named_meta_gga = meta_gga_components_by_name().find(lowered);
+        if (named_meta_gga != meta_gga_components_by_name().end()) {
+            return std::make_unique<LibXCMetaGGAExchangeCorrelationFunctional>(
+                named_meta_gga->second.first,
+                named_meta_gga->second.second,
+                number_of_spin_components,
+                name);
+        }
 
         // Map common names to LibXC IDs
         int exchange_functional_id = -1;
@@ -93,6 +130,19 @@ class XCFunctionalFactory {
                 resolve_libxc_component(lowered.substr(6, separator_position - 6), name);
             correlation_functional_id =
                 resolve_libxc_component(lowered.substr(separator_position + 1), name);
+            /**
+             * A pair with a meta-GGA half goes to the meta-GGA class, which
+             * evaluates it when the other half is one too and otherwise refuses
+             * with the reason; XC_LibXC takes LDA and GGA pairs and refuses the rest.
+             */
+            if (xc_family_from_id(exchange_functional_id, nullptr, nullptr) == XC_FAMILY_MGGA ||
+                xc_family_from_id(correlation_functional_id, nullptr, nullptr) == XC_FAMILY_MGGA) {
+                return std::make_unique<LibXCMetaGGAExchangeCorrelationFunctional>(
+                    exchange_functional_id,
+                    correlation_functional_id,
+                    number_of_spin_components,
+                    name);
+            }
             return std::make_unique<XC_LibXC>(
                 exchange_functional_id, correlation_functional_id, number_of_spin_components, name);
         }
@@ -137,12 +187,29 @@ class XCFunctionalFactory {
 
         throw std::runtime_error(
             "Unknown XC functional: " + name +
-            ". Try: PZ, PBE, PBEsol, BLYP, revPBE, RPBE (case-insensitive); or "
+            ". Try: PZ, PBE, PBEsol, BLYP, revPBE, RPBE, or the meta-GGAs r2SCAN, SCAN, TPSS "
+            "(case-insensitive); or "
             "'libxc:EXCHANGE:CORRELATION' with LibXC ids or names, e.g. 'libxc:117:130' or "
             "'libxc:gga_x_rpbe:gga_c_pbe'; or QE's LibXC form XC-xxxx-xxxx-xxxx-xxxx");
     }
 
   private:
+    /**
+     * The meta-GGAs known by name, as (exchange, correlation) LibXC ids:
+     * r2SCAN, Furness, Kaplan, Ning, Perdew and Sun, J. Phys. Chem. Lett. 11, 8208
+     * (2020); SCAN, Sun, Ruzsinszky and Perdew, Phys. Rev. Lett. 115, 036402
+     * (2015); TPSS, Tao, Perdew, Staroverov and Scuseria, Phys. Rev. Lett. 91,
+     * 146401 (2003).
+     */
+    static const std::map<std::string, std::pair<int, int>>& meta_gga_components_by_name() {
+        static const std::map<std::string, std::pair<int, int>> components{
+            {"r2scan", {XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN}},
+            {"scan", {XC_MGGA_X_SCAN, XC_MGGA_C_SCAN}},
+            {"tpss", {XC_MGGA_X_TPSS, XC_MGGA_C_TPSS}},
+        };
+        return components;
+    }
+
     static std::string to_lower(std::string text) {
         for (auto& character : text)
             character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));

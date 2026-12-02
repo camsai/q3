@@ -375,6 +375,12 @@ class QEInputParser : public InputParser {
         std::string atomic_positions_units = "crystal";
 
         /**
+         * K_POINTS option. Only `automatic` states a Monkhorst-Pack grid; the
+         * list and path options do not, whatever their first row holds.
+         */
+        std::string kpoints_option;
+
+        /**
          * Whether the deck states the two DFT-D3 sub-options itself. pw.x's
          * defaults for them are not what Q3 implements, so a D3 deck that
          * leaves either one out is refused once the whole file is read --
@@ -466,6 +472,7 @@ class QEInputParser : public InputParser {
             }
             if (lower.find("k_points") != std::string::npos) {
                 section = "k_points";
+                kpoints_option = read_kpoints_option(lower);
                 continue;
             }
             /**
@@ -1060,6 +1067,17 @@ class QEInputParser : public InputParser {
                 stream >> data.kpoint_grid_dimension_1 >> data.kpoint_grid_dimension_2 >>
                     data.kpoint_grid_dimension_3 >> data.kpoint_grid_shift_1 >>
                     data.kpoint_grid_shift_2 >> data.kpoint_grid_shift_3;
+                /**
+                 * Only an `automatic` card states a grid. A list or path card
+                 * (`tpiba`, `crystal`, their `_b` and `_c` forms) opens with its
+                 * point count, which the line above takes for a first mesh
+                 * dimension. Marked as a grid the deck asked for, it would let a
+                 * non-self-consistent run diagonalize a 6x1x1 mesh, reduced by
+                 * symmetry, in place of the six points a band path lists; left
+                 * unmarked, that run is refused for want of its k-points.
+                 */
+                if (kpoints_option == "automatic")
+                    data.kpoint_grid_set_by_input = true;
                 section = "";
             } else if (section == "hubbard") {
                 /**
@@ -1269,6 +1287,26 @@ class QEInputParser : public InputParser {
             return option;
         throw std::runtime_error("QE CELL_PARAMETERS option '" + option +
                                  "' is not recognized; the card takes alat, bohr or angstrom");
+    }
+
+    /**
+     * The option on a K_POINTS header line, written bare or in parentheses or braces,
+     * or empty for a card that names none.
+     *
+     * pw.x's input documentation lists eight: `automatic`, whose body is a
+     * Monkhorst-Pack grid; `gamma`; and the list and path forms `tpiba`, `crystal`,
+     * `tpiba_b`, `crystal_b`, `tpiba_c` and `crystal_c`. The option is returned as
+     * written rather than checked against that list: the reader uses it only to tell
+     * a grid the deck stated from every other form.
+     */
+    static std::string read_kpoints_option(const std::string& lower_header) {
+        const std::string card_name = "k_points";
+        std::string option;
+        for (char character : lower_header.substr(lower_header.find(card_name) + card_name.size()))
+            if (std::string("(){}").find(character) == std::string::npos &&
+                !std::isspace(static_cast<unsigned char>(character)))
+                option += character;
+        return option;
     }
 
     /**

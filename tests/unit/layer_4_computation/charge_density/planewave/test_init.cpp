@@ -104,7 +104,7 @@ Crystal make_wurtzite_silicon_carbide() {
 }
 
 void generate_basis(const Crystal& crystal, PlanewaveBasis& basis) {
-    // Not gamma-only (that path skips the symmetrizer); estimated FFT plans, for speed.
+    // The whole sphere; estimated FFT plans, for speed.
     basis.generate(serial_policy,
                    crystal,
                    wavefunction_cutoff_rydberg,
@@ -480,4 +480,72 @@ TEST(PlanewaveChargeDensitySymmetrizer, RealSpaceEntryPointRemovesThemToo) {
     EXPECT_LT(max_difference(round_trip, symmetrized(symmetrizer, basis, density)),
               transform_tolerance);
     EXPECT_LT(std::abs(round_trip[index_of.at({0, 0, 1})]), transform_tolerance);
+}
+
+namespace {
+
+/**
+ * Symmetrize the same pseudo-random density on the whole sphere and on the half sphere of
+ * one cell, and return the largest difference between the half sphere's components and the
+ * whole sphere's at the same G-vectors.
+ */
+Real half_sphere_departure_from_whole_sphere(const Crystal& crystal, unsigned seed) {
+    PlanewaveBasis whole;
+    generate_basis(crystal, whole);
+    PlanewaveBasis half;
+    half.generate(serial_policy,
+                  crystal,
+                  wavefunction_cutoff_rydberg,
+                  charge_density_cutoff_rydberg,
+                  /*is_gamma_only=*/true,
+                  /*use_measured_fft_planning=*/false);
+
+    PlanewaveChargeDensitySymmetrizer whole_symmetrizer;
+    whole_symmetrizer.build_shells(crystal, whole);
+    PlanewaveChargeDensitySymmetrizer half_symmetrizer;
+    half_symmetrizer.build_shells(crystal, half);
+    EXPECT_TRUE(half_symmetrizer.is_initialized()) << "the half sphere is symmetrized";
+
+    const auto whole_index_of = miller_index_map(whole);
+    const auto density = hermitian_pseudo_random_density(whole, whole_index_of, seed);
+    const auto whole_result = symmetrized(whole_symmetrizer, whole, density);
+
+    // The half sphere holds one of each pair; its components are the whole sphere's there.
+    std::vector<Complex> half_density(static_cast<std::size_t>(half.number_of_g_vectors()));
+    std::vector<int> whole_index(half_density.size());
+    for (int g_vector_index = 0; g_vector_index < half.number_of_g_vectors(); g_vector_index++) {
+        const auto& miller = half.g_vectors()[g_vector_index].miller;
+        whole_index[g_vector_index] = whole_index_of.at({miller.x, miller.y, miller.z});
+        half_density[g_vector_index] = density[whole_index[g_vector_index]];
+    }
+    EXPECT_LT(2 * half.number_of_g_vectors(), whole.number_of_g_vectors() + 2)
+        << "the half sphere stores about half the vectors";
+    const auto half_result = symmetrized(half_symmetrizer, half, half_density);
+
+    Real worst = 0.0;
+    for (std::size_t g_vector_index = 0; g_vector_index < half_result.size(); g_vector_index++) {
+        worst = std::max(
+            worst,
+            std::abs(half_result[g_vector_index] - whole_result[whole_index[g_vector_index]]));
+    }
+    return worst;
+}
+
+} // namespace
+
+/**
+ * The half sphere of a single Γ point stores one G of each ±G pair, so a rotation can carry a
+ * stored G to one whose partner is stored instead. The average must read and write the
+ * conjugate there, and must come out as the whole sphere's average at every stored G: in a
+ * cell with non-symmorphic operations (diamond silicon about a bond centre), a supercell whose
+ * group is mostly pure translations, and a polar cell with a screw axis, where a G may share
+ * its orbit with its own partner only.
+ */
+TEST(PlanewaveChargeDensitySymmetrizer, HalfSphereAverageEqualsTheWholeSpheres) {
+    EXPECT_LT(half_sphere_departure_from_whole_sphere(make_bond_centred_silicon(), 23),
+              invariance_tolerance);
+    EXPECT_LT(half_sphere_departure_from_whole_sphere(make_bond_centred_silicon_2x2x2(), 29),
+              invariance_tolerance);
+    EXPECT_LT(half_sphere_departure_from_whole_sphere(make_wurtzite_silicon_carbide(), 31),
+              invariance_tolerance);
 }

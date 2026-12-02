@@ -45,6 +45,9 @@
 #include "layer_4_computation/diagonalizer/planewave/init.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/init.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/serial.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/kinetic_potential/assigned.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/kinetic_potential/init.hpp"
+#include "layer_4_computation/diagonalizer/planewave/internal/kinetic_potential/null.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/overlap/pseudopotential/factory.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/projector_set_provider.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/subspace_manager/init.hpp"
@@ -300,6 +303,16 @@ class PlanewaveDavidsonDiagonalizer : public PlanewaveDiagonalizer {
     }
 
     /**
+     * Keep v_τ for the solves that follow: each solve() gives it to its
+     * applicator, which may not exist yet. Never called for a functional that
+     * does not read τ, whose solver keeps the null kinetic potential and whose
+     * applicator the null term.
+     */
+    void set_kinetic_potential(const std::vector<Real>& kinetic_potential) override {
+        kinetic_potential_ = std::make_unique<AssignedPlanewaveKineticPotential>(kinetic_potential);
+    }
+
+    /**
      * Set the dense block-diagonal Hubbard D-matrix (refreshed once per SCF iteration).
      * No-op if the applicator has not been created yet (before first solve()).
      */
@@ -362,9 +375,10 @@ class PlanewaveDavidsonDiagonalizer : public PlanewaveDiagonalizer {
             applicator.update_potential(real_space_potential);
         }
 
-        // Configure the applicator for this k-point.
+        // Configure the applicator for this k-point; v_τ has to be in place before it is.
         {
             StageTimer kpoint_timer("davidson.prepare.kpoint");
+            kinetic_potential_->give_to(applicator);
             applicator.prepare_kpoint(
                 kpoint_index, number_of_plane_waves, g_vector_indices, kinetic_energy_squared);
         }
@@ -1170,6 +1184,9 @@ class PlanewaveDavidsonDiagonalizer : public PlanewaveDiagonalizer {
     ProjectorSetProvider projector_set_provider_;
     std::map<int, const q3::Matrix<Complex>*> pending_cached_hubbard_projectors_;
     const std::vector<Complex>* pending_hubbard_d_matrix_ = nullptr;
+    /// The v_τ last handed over, given to each solve's applicator; the null one until then.
+    std::unique_ptr<PlanewaveKineticPotential> kinetic_potential_ =
+        std::make_unique<NullPlanewaveKineticPotential>();
     /// Whether a Hubbard projector set or D matrix has ever been handed to this solver.
     bool hubbard_term_was_set_ = false;
 

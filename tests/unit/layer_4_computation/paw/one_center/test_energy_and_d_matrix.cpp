@@ -22,7 +22,7 @@
  */
 
 #include "io/pseudopotential/upf_reader.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/libxc.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
 #include "layer_4_computation/paw/one_center/d_matrix.hpp"
 #include "layer_4_computation/paw/one_center/energy.hpp"
 #include <gtest/gtest.h>

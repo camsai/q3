@@ -48,7 +48,7 @@ TEST(ExchangeCorrelationGradientStressCalculatorFactory, LocalFunctionalResolves
     StubDensitySource density_source;
     StressTensorContributions result;
     auto functional = XCFunctionalFactory::create("PZ", 1);
-    ASSERT_FALSE(functional->requires_density_gradient());
+    ASSERT_FALSE(functional->pointwise().requires_density_gradient());
 
     auto calculator = create_exchange_correlation_gradient_stress_calculator(
         *functional, crystal_structure, planewave_basis, scf_state, density_source, result);
@@ -73,7 +73,7 @@ TEST(ExchangeCorrelationGradientStressCalculatorFactory,
     StubDensitySource density_source;
     StressTensorContributions result;
     auto functional = XCFunctionalFactory::create("PBE", 1);
-    ASSERT_TRUE(functional->requires_density_gradient());
+    ASSERT_TRUE(functional->pointwise().requires_density_gradient());
 
     auto calculator = create_exchange_correlation_gradient_stress_calculator(
         *functional, crystal_structure, planewave_basis, scf_state, density_source, result);

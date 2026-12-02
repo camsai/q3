@@ -41,6 +41,13 @@ TEST(Constants, SqrtPiValue) {
     EXPECT_NEAR(constants::sqrt_pi, std::sqrt(constants::pi), 1e-14);
 }
 
+/// The literal is (3/10)(6π²)^(2/3), the Thomas-Fermi coefficient of one spin channel.
+TEST(Constants, ThomasFermiKineticEnergyDensityCoefficientValue) {
+    EXPECT_NEAR(constants::thomas_fermi_kinetic_energy_density_coefficient,
+                0.3 * std::pow(6.0 * constants::pi * constants::pi, 2.0 / 3.0),
+                1e-14);
+}
+
 TEST(Constants, Sqrt2Value) {
     EXPECT_NEAR(constants::sqrt2, std::sqrt(2.0), 1e-14);
 }

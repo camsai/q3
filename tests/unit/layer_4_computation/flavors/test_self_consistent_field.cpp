@@ -1,11 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/summed.hpp"
 #include "layer_4_computation/flavors/self_consistent_field.hpp"
 
 using namespace q3;
@@ -185,4 +189,129 @@ TEST(SelfConsistentFieldRecords, EveryReasonTheStressIsIncompleteIsKept) {
     EXPECT_EQ(parsed["runtime_log"]["incomplete"]["stress"],
               "no DFT+U stress term; distributed band group");
     EXPECT_FALSE(parsed["runtime_log"]["incomplete"].contains("forces"));
+}
+
+namespace {
+
+/**
+ * A functional whose energy depends on where the atoms are, as one organised
+ * around them does, and which says whether its forces leave a term out.
+ */
+class PositionDependentFunctional : public XCFunctional {
+  public:
+    explicit PositionDependentFunctional(std::optional<std::string> missing_force_term,
+                                         std::optional<std::string> missing_stress_term = {})
+        : missing_force_term_(std::move(missing_force_term))
+        , missing_stress_term_(std::move(missing_stress_term)) {}
+
+    [[nodiscard]] Real evaluate(ExchangeCorrelationEvaluation& /*evaluation*/) const override {
+        return 0.0;
+    }
+
+    [[nodiscard]] std::optional<std::string> missing_force_term() const override {
+        return missing_force_term_;
+    }
+
+    [[nodiscard]] std::optional<std::string> missing_stress_term() const override {
+        return missing_stress_term_;
+    }
+
+    [[nodiscard]] std::string name() const override {
+        return "position-dependent";
+    }
+
+  private:
+    std::optional<std::string> missing_force_term_;
+    std::optional<std::string> missing_stress_term_;
+};
+
+/// Forces of two atoms with an exchange-correlation term of their own, or without one.
+AtomicForcesContributions two_atom_contributions(bool with_exchange_correlation) {
+    AtomicForcesContributions contributions;
+    contributions.ewald = {{0.3, 0.0, 0.0}, {-0.3, 0.0, 0.0}};
+    if (with_exchange_correlation) {
+        contributions.exchange_correlation =
+            std::vector<Vector3D>{{0.0, 0.04, 0.0}, {0.0, -0.04, 0.0}};
+    }
+    return contributions;
+}
+
+} // namespace
+
+/**
+ * A functional organised around atoms adds its −∂E/∂R as the
+ * `exchange_correlation` force contribution. Any other run's breakdown has no
+ * such key, so its results are what they were before the term existed.
+ */
+TEST(SelfConsistentFieldRecords, TheExchangeCorrelationForceIsListedOnlyWhenThereIsOne) {
+    generated::Results with_term = new_results("self_consistent_field");
+    SelfConsistentFieldFlavor::record_forces(
+        with_term, {{0.3, 0.04, 0.0}, {-0.3, -0.04, 0.0}}, two_atom_contributions(true));
+    const nlohmann::json parsed = serialized(with_term);
+    ASSERT_TRUE(parsed["properties"]["force_contributions"].contains("exchange_correlation"));
+    const nlohmann::json& term =
+        parsed["properties"]["force_contributions"]["exchange_correlation"];
+    EXPECT_EQ(term["units"], "Ry/a.u.");
+    EXPECT_DOUBLE_EQ(term["values"][1]["value"][1], -0.04);
+
+    generated::Results without_term = new_results("self_consistent_field");
+    SelfConsistentFieldFlavor::record_forces(
+        without_term, {{0.3, 0.0, 0.0}, {-0.3, 0.0, 0.0}}, two_atom_contributions(false));
+    EXPECT_FALSE(serialized(without_term)["properties"]["force_contributions"].contains(
+        "exchange_correlation"));
+}
+
+/**
+ * Forces from a functional that says it leaves a term out are recorded as
+ * incomplete, with its reason, which is what stops the relaxation workflows;
+ * a functional whose forces are complete leaves no runtime_log.incomplete at
+ * all. A sum of functionals gives every term's reason.
+ */
+TEST(SelfConsistentFieldRecords, AFunctionalThatLeavesAForceTermOutMarksTheForcesIncomplete) {
+    generated::Results incomplete = new_results("self_consistent_field");
+    SelfConsistentFieldFlavor::record_forces(
+        incomplete, {{0.3, 0.04, 0.0}, {-0.3, -0.04, 0.0}}, two_atom_contributions(true));
+    SelfConsistentFieldFlavor::record_missing_force_term(
+        incomplete, PositionDependentFunctional("the block cutoff is not differentiated"));
+    const nlohmann::json parsed = serialized(incomplete);
+    EXPECT_EQ(parsed["runtime_log"]["incomplete"]["forces"],
+              "the block cutoff is not differentiated");
+    EXPECT_FALSE(parsed["runtime_log"]["incomplete"].contains("stress"));
+    EXPECT_TRUE(parsed["properties"]["force_contributions"].contains("exchange_correlation"));
+
+    generated::Results complete = new_results("self_consistent_field");
+    SelfConsistentFieldFlavor::record_forces(
+        complete, {{0.3, 0.04, 0.0}, {-0.3, -0.04, 0.0}}, two_atom_contributions(true));
+    SelfConsistentFieldFlavor::record_missing_force_term(complete,
+                                                         PositionDependentFunctional(std::nullopt));
+    EXPECT_FALSE(serialized(complete)["runtime_log"].contains("incomplete"));
+
+    std::vector<std::unique_ptr<XCFunctional>> terms;
+    terms.push_back(std::make_unique<PositionDependentFunctional>("first term"));
+    terms.push_back(std::make_unique<PositionDependentFunctional>(std::nullopt));
+    terms.push_back(std::make_unique<PositionDependentFunctional>("third term"));
+    generated::Results summed = new_results("self_consistent_field");
+    SelfConsistentFieldFlavor::record_missing_force_term(
+        summed, SummedExchangeCorrelationFunctional(std::move(terms)));
+    EXPECT_EQ(serialized(summed)["runtime_log"]["incomplete"]["forces"], "first term; third term");
+}
+
+/**
+ * A functional without a strain derivative supplies no stress, and the results
+ * say why; one with it supplies the stress and leaves runtime_log.incomplete out.
+ */
+TEST(SelfConsistentFieldRecords, AFunctionalWithoutAStrainDerivativeSuppliesNoStress) {
+    generated::Results without_strain_derivative = new_results("self_consistent_field");
+    EXPECT_TRUE(SelfConsistentFieldFlavor::record_missing_stress_term(
+        without_strain_derivative,
+        PositionDependentFunctional(std::nullopt, "no strain derivative of the features")));
+    const nlohmann::json parsed = serialized(without_strain_derivative);
+    EXPECT_EQ(parsed["runtime_log"]["incomplete"]["stress"],
+              "no strain derivative of the features");
+    EXPECT_FALSE(parsed["runtime_log"]["incomplete"].contains("forces"));
+
+    generated::Results with_strain_derivative = new_results("self_consistent_field");
+    EXPECT_FALSE(SelfConsistentFieldFlavor::record_missing_stress_term(
+        with_strain_derivative, PositionDependentFunctional(std::nullopt)));
+    EXPECT_FALSE(serialized(with_strain_derivative)["runtime_log"].contains("incomplete"));
 }

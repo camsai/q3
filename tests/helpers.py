@@ -695,6 +695,13 @@ def _mass_for_species(species_label):
     return ATOMIC_MASSES.get(stripped, 1.0)
 
 
+def _qe_input_dft_line(input_dft, dispersion):
+    """The &SYSTEM input_dft line for generate_qe_input()."""
+    if input_dft is not None:
+        return f"  input_dft = '{input_dft}'"
+    return "  input_dft = 'pbe'" if dispersion == "d3bj" else f"  input_dft = '{LIBXC_PBE}'"
+
+
 def generate_qe_input(
     case_name,
     material_name,
@@ -720,6 +727,7 @@ def generate_qe_input(
     coordinate_overrides=None,
     convergence_threshold=1.0e-8,
     diagonalization=None,
+    input_dft=None,
 ):
     """Generate a QE pw.x input file matching Q3's parameters.
 
@@ -752,6 +760,11 @@ def generate_qe_input(
     convergence_threshold: density-residual threshold written as QE's
     ``conv_thr``. Callers must pass the value from the matching Q3 input when it
     differs from the repository-wide 1e-8 default.
+
+    input_dft: QE's functional, written verbatim; unset, LibXC's PBE (or 'pbe'
+    with D3, whose module reads only plain names). A meta-GGA through LibXC
+    takes QE's six-slot form, the last two being the meta-GGA exchange and
+    correlation: 'XC-000I-000I-000I-000I-497L-498L' is r2SCAN.
     """
     celldm1 = compute_celldm1(material_name)
     ibrav = compute_ibrav(material_name)
@@ -786,7 +799,7 @@ def generate_qe_input(
             # parse the LibXC notation code used everywhere else in this file.
             # Both forms select the identical PBE functional; only the dft-d3
             # module cares about the difference.
-            "  input_dft = 'pbe'" if dispersion == "d3bj" else f"  input_dft = '{LIBXC_PBE}'",
+            _qe_input_dft_line(input_dft, dispersion),
         ]
     )
     if tot_charge != 0.0:

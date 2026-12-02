@@ -54,10 +54,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -153,10 +153,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -202,7 +202,7 @@ jobs:
           echo "dir=$(ccache --get-config cache_dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache ccache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.ccache.outputs.dir }}
           # actions/cache writes only when the key is new, so a key that moves
@@ -215,7 +215,7 @@ jobs:
             ccache-${{ runner.os }}-
 
       - name: Cache Build Directory
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build
           key: build-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}-${{ github.sha }}
@@ -316,7 +316,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The change detection below diffs against the base branch, which a
           # shallow clone does not have.
@@ -369,7 +369,7 @@ jobs:
 
       - name: Set up Python
         if: steps.check_changes.outputs.changes == 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -399,7 +399,7 @@ jobs:
 
       - name: Cache ccache
         if: steps.check_changes.outputs.changes == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.ccache.outputs.dir }}
           key: ccache-wannier-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}-${{ github.run_id }}
@@ -469,10 +469,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -506,7 +506,7 @@ jobs:
           echo "dir=$(ccache --get-config cache_dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache ccache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.ccache.outputs.dir }}
           # actions/cache writes only when the key is new, so a key that moves
@@ -591,13 +591,13 @@ jobs:
 
     steps:
       - name: Checkout this repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Every tag, for git/version.
           fetch-depth: 0
 
       - name: Checkout actions repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: camsai/actions
           path: actions

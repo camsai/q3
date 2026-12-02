@@ -631,6 +631,27 @@ TEST(YAMLParserUnknownKeys, ModelAndMethodTypeSubtypeAreAcceptedButUnused) {
     std::remove(path.c_str());
 }
 
+/**
+ * A non-self-consistent run has no k-point set to fall back on, so it must
+ * tell a stated grid from the 1x1x1 default: `method.scf.kgrid.dimensions`
+ * marks the grid as the input's own, and a manifest without it leaves it unset.
+ */
+TEST(YAMLParserKpointGrid, AStatedGridIsMarkedAsSetByInput) {
+    YAMLInputParser parser;
+    std::string path = write_temporary_yaml(full_manifest_yaml);
+    EXPECT_TRUE(parser.parse(path).kpoint_grid_set_by_input);
+    std::remove(path.c_str());
+
+    path = write_temporary_yaml(
+        replace_first(full_manifest_yaml,
+                      "    kgrid:\n      dimensions: [2, 2, 2]\n      shifts: [0, 0, 0]\n",
+                      ""));
+    const InputData without_grid = parser.parse(path);
+    EXPECT_FALSE(without_grid.kpoint_grid_set_by_input);
+    EXPECT_EQ(without_grid.kpoint_grid_dimension_1, 1);
+    std::remove(path.c_str());
+}
+
 TEST(YAMLParserUnknownKeys, UnknownMethodKeyThrows) {
     std::string yaml_content =
         replace_first(full_manifest_yaml, "subtype: norm-conserving", "subtyp: norm-conserving");

@@ -35,7 +35,11 @@ create_exchange_correlation_gradient_stress_calculator(
     const NormConservingPlanewaveKohnShamSCFState& scf_state,
     const ExchangeCorrelationStressDensitySource& density_source,
     StressTensorContributions& result) {
-    if (exchange_correlation_functional.requires_density_gradient()) {
+    /**
+     * The stress formulas here are those of a point-by-point functional; one
+     * that has no such form refuses in pointwise(), with its own message.
+     */
+    if (exchange_correlation_functional.pointwise().requires_density_gradient()) {
         return std::make_unique<GradientCorrectedExchangeCorrelationGradientStressCalculator>(
             crystal_structure, planewave_basis, scf_state, density_source, result);
     }

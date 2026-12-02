@@ -47,7 +47,10 @@ def run_nscf(
     ----------
     input_path:
         Path to a Q3 YAML input file with ``calculation: nscf`` (or
-        ``non_self_consistent_field``) and a ``kpoints_list`` section.
+        ``non_self_consistent_field``) and its k-points: a ``kpoints_list``
+        section, used as written, or a ``method.scf.kgrid``, reduced to its
+        irreducible wedge by symmetry unless ``control.disable_symmetry`` is
+        set.
     q3_binary:
         Explicit path to the ``q3`` binary.  Used only in Mode A (subprocess).
         Auto-detected when ``None``.
@@ -69,10 +72,10 @@ def run_nscf(
     Raises
     ------
     Q3InputError
-        If the input file specifies a non-NSCF calculation type or is missing
-        ``kpoints_list``.
+        If the input file specifies a non-NSCF calculation type.
     Q3RuntimeError
-        If the engine exits with a non-zero status (e.g. checkpoint missing).
+        If the engine exits with a non-zero status (e.g. checkpoint missing, or
+        no k-points given).
     """
     input_path = ensure_calculation_type(
         input_path,

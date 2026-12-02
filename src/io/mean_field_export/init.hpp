@@ -38,6 +38,20 @@ class MeanFieldExporter {
     virtual void export_to_directory(const MeanFieldRecord& record,
                                      const std::string& directory) const = 0;
 
+    /**
+     * Told, before a record is built, that the run's exchange-correlation
+     * operator is more than the local potential V_xc(G) a MeanFieldRecord
+     * carries: `functional_name` also has `operator_beyond_local_potential`
+     * (the −½∇·(v_τ∇ψ) term of a functional that reads the kinetic energy
+     * density). A format whose consumer takes V_xc(G) for the whole operator
+     * refuses with std::runtime_error, since the eigenvalues it would be handed
+     * contain a term that V_xc does not, and nothing in the files says so. The
+     * Null exporter writes nothing and accepts.
+     */
+    virtual void refuse_exchange_correlation_beyond_local_potential(
+        const std::string& functional_name,
+        const std::string& operator_beyond_local_potential) const = 0;
+
     /// Format name as accepted by the input ("none", "berkeleygw", ...).
     [[nodiscard]] virtual std::string name() const = 0;
 };

@@ -9,6 +9,9 @@ from typing import Dict, List
 from mat3ra.esse.models.properties_directory.non_scalar.band_gaps import (
     BandGapsPropertySchema,
 )
+from mat3ra.esse.models.properties_directory.non_scalar.density_of_states import (
+    DensityOfStatesPropertySchema,
+)
 from mat3ra.esse.models.properties_directory.non_scalar.eigenvalues_at_kpoints import (
     EigenvaluesAtKPointsPropertySchema,
 )
@@ -88,11 +91,12 @@ class Properties(RecordsBlock):
             | ConductionBandMinimumPropertySchema
             | TotalMagnetizationPropertySchema
             | AbsoluteMagnetizationPropertySchema
+            | DensityOfStatesPropertySchema
         ]
         | None
     ) = None
     """
-    Every result ESSE has a property schema for, as that ESSE record and nowhere else in this file, each validated against the ESSE schema itself: total_energy, total_energy_contributions (eigenvalues, hartree, exchange_correlation, ewald, temperatureEntropy), fermi_energy and eigenvalues_at_kpoints always; atomic_forces (ids 1-based, as in the material basis) whenever forces were computed, and stress_tensor and pressure whenever the stress was, a known-missing term in either being named in runtime_log.incomplete; band_edge_valence_max, the highest eigenvalue at or below the Fermi energy, and band_edge_conduction_min, the lowest above it, each when such a level exists and with its k-point when the run lists k-point coordinates; band_gaps, as a 'direct' and an 'indirect' entry, when both band edges exist and no level is fractionally occupied; magnetization_total, the integral of rho_up - rho_down over the cell, and magnetization_absolute, the integral of its absolute value, for a spin-polarized run (the total alone is zero both for a converged antiferromagnet and for one that collapsed to non-magnetic); convergence_electronic, the total energy after each SCF iteration as one row, where the flavor records that trajectory. eigenvalues_at_kpoints lists one entry per k-point state with one spin channel: a spin-polarized run lists every k-point twice, the spin-up states first and then the spin-down ones, each at half the k-point's weight; weights sum to 2.0 over the k-points, the spin degeneracy included, and occupations are fractions in [0, 1]. A quantity ESSE has no property schema for yet is one of the blocks beside these records, carrying its own units, until the schema is added to ESSE (AGENTS.md, 'Output schemas').
+    Every result ESSE has a property schema for, as that ESSE record and nowhere else in this file, each validated against the ESSE schema itself: total_energy, total_energy_contributions (eigenvalues, hartree, exchange_correlation, ewald, temperatureEntropy), fermi_energy and eigenvalues_at_kpoints always; atomic_forces (ids 1-based, as in the material basis) whenever forces were computed, and stress_tensor and pressure whenever the stress was, a known-missing term in either being named in runtime_log.incomplete; band_edge_valence_max, the highest eigenvalue at or below the Fermi energy, and band_edge_conduction_min, the lowest above it, each when such a level exists and with its k-point when the run lists k-point coordinates; band_gaps, as a 'direct' and an 'indirect' entry, when both band edges exist and no level is fractionally occupied; magnetization_total, the integral of rho_up - rho_down over the cell, and magnetization_absolute, the integral of its absolute value, for a spin-polarized run (the total alone is zero both for a converged antiferromagnet and for one that collapsed to non-magnetic); convergence_electronic, the total energy after each SCF iteration as one row, where the flavor records that trajectory; density_of_states, the Gaussian-broadened total density of states (xDataArray the energy grid in eV, one series of states per eV per cell with spin included, an empty legend), which the engine never writes but q3.workflows.dos.add_density_of_states_to_results adds to a finished run's file from its eigenvalues_at_kpoints. eigenvalues_at_kpoints lists one entry per k-point state with one spin channel: a spin-polarized run lists every k-point twice, the spin-up states first and then the spin-down ones, each at half the k-point's weight; weights sum to 2.0 over the k-points, the spin degeneracy included, and occupations are fractions in [0, 1]. A quantity ESSE has no property schema for yet is one of the blocks beside these records, carrying its own units, until the schema is added to ESSE (AGENTS.md, 'Output schemas').
     """
     energy_contributions: EnergyContributions | None = None
     isolated_system_correction: IsolatedSystemCorrection | None = None
@@ -106,7 +110,7 @@ class Properties(RecordsBlock):
         None, title="force contributions"
     )
     """
-    The per-atom force broken down by physical mechanism ('local', 'ewald', 'nonlocal', 'core_correction', 'augmentation', 'dispersion', 'hubbard'). A total that disagrees with a reference says only that something is wrong; the term that disagrees says what.
+    The per-atom force broken down by physical mechanism ('local', 'ewald', 'nonlocal', 'core_correction', 'augmentation', 'dispersion', 'hubbard', and 'exchange_correlation' only for a functional whose energy depends on the atomic positions at a fixed density). A total that disagrees with a reference says only that something is wrong; the term that disagrees says what.
     """
     stress_contributions: Dict[str, StressTensorPropertySchema] | None = Field(
         None, title="stress contributions"

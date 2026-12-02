@@ -232,6 +232,27 @@ density = result["dos"]["dos"]
 fermi = result["dos"]["fermi_energy_ry"]
 ```
 
+The same energies and densities are also saved into the SCF's own results
+file, `result["results_path"]` (`<outdir>/<prefix>_results.json`), converted to
+eV, as ESSE's `density_of_states` record among `properties.records`:
+`xDataArray` holds the energy grid in eV and `yDataSeries[0]` the density of
+states at each of those energies, in states per eV per cell:
+
+```text
+{
+    "name": "density_of_states",
+    "xAxis": { "label": "energy", "units": "eV" },
+    "yAxis": { "label": "density of states", "units": "states/eV/unitcell" },
+    "xDataArray": [-6.301, -6.278, ...],
+    "yDataSeries": [[1.43e-8, 3.45e-8, ...]],
+    "legend": []
+}
+```
+
+A results file from a run made elsewhere gets the same record from
+`q3.workflows.dos.add_density_of_states_to_results(path)`; with
+`skip_scf=True` there is no file and nothing is written.
+
 The check worth running on any DOS — integrate it up to the Fermi level and see
 whether you get your electrons back:
 

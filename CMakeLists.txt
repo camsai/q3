@@ -331,6 +331,68 @@ execute_process(COMMAND ${CMAKE_COMMAND}
 add_library(q3_cpp INTERFACE)
 target_include_directories(q3_cpp INTERFACE src ${Q3_GENERATED_INCLUDE_DIR})
 
+# ---------- Model runtimes for machine-learned functionals (opt-in) ----------
+# Each runtime loads one model file format and brings one large library, so each
+# has its own flag and a default build has neither. They are the only sources
+# that include those libraries; everything else sees MachineLearnedModelRuntime
+# and finds a runtime by name in machine_learned_model_runtime_registry().
+#
+#   -DQ3_WITH_TORCHSCRIPT=ON   libtorch. Point Torch_DIR at the share/cmake/Torch
+#                              directory of a libtorch distribution or of the
+#                              `torch` Python package. Use Torch_DIR rather than
+#                              CMAKE_PREFIX_PATH: a prefix path is searched for
+#                              every package, and a libtorch that bundles its own
+#                              OpenMP then gets picked up as Q3's.
+#   -DQ3_WITH_ONNXRUNTIME=ON   ONNX Runtime. Point ONNXRUNTIME_ROOT at a prefix
+#                              holding include/onnxruntime_cxx_api.h and
+#                              lib/libonnxruntime.
+option(Q3_WITH_TORCHSCRIPT "Build the TorchScript model runtime (needs libtorch)" OFF)
+option(Q3_WITH_ONNXRUNTIME "Build the ONNX model runtime (needs ONNX Runtime)" OFF)
+if(Q3_WITH_TORCHSCRIPT OR Q3_WITH_ONNXRUNTIME)
+    # The libraries are linked PRIVATE: libtorch's target carries its own language
+    # standard (C++20 as of 2.15) and compile flags, which must stay inside this
+    # library and not reach the rest of Q3 through q3_cpp. A static library still
+    # passes its private dependencies on to whatever links it.
+    add_library(q3_model_runtimes STATIC)
+    target_include_directories(q3_model_runtimes PRIVATE src)
+    set(Q3_MODEL_RUNTIME_DIRECTORY
+        src/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned)
+    if(Q3_WITH_TORCHSCRIPT)
+        find_package(Torch REQUIRED)
+        target_sources(q3_model_runtimes PRIVATE
+            ${Q3_MODEL_RUNTIME_DIRECTORY}/internal/energy_model/torchscript.cpp)
+        target_link_libraries(q3_model_runtimes PRIVATE ${TORCH_LIBRARIES})
+        target_compile_definitions(q3_cpp INTERFACE Q3_WITH_TORCHSCRIPT)
+        message(STATUS "Model runtime: TorchScript (libtorch ${Torch_VERSION})")
+        # A private OpenMP runtime inside the libtorch distribution; checked
+        # against Q3's own in the OpenMP section below.
+        find_file(Q3_TORCH_BUNDLED_OPENMP
+            NAMES libomp.dylib libomp.so libiomp5.dylib libiomp5.so
+            PATHS ${TORCH_INSTALL_PREFIX}/lib
+            NO_DEFAULT_PATH)
+    endif()
+    if(Q3_WITH_ONNXRUNTIME)
+        find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
+            HINTS ${ONNXRUNTIME_ROOT} ENV ONNXRUNTIME_ROOT
+            PATH_SUFFIXES include include/onnxruntime)
+        find_library(ONNXRUNTIME_LIBRARY onnxruntime
+            HINTS ${ONNXRUNTIME_ROOT} ENV ONNXRUNTIME_ROOT
+            PATH_SUFFIXES lib lib64)
+        if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+            message(FATAL_ERROR
+                "Q3_WITH_ONNXRUNTIME=ON but ONNX Runtime was not found. Set ONNXRUNTIME_ROOT to "
+                "a prefix holding include/onnxruntime_cxx_api.h and lib/libonnxruntime.")
+        endif()
+        target_sources(q3_model_runtimes PRIVATE
+            ${Q3_MODEL_RUNTIME_DIRECTORY}/internal/tensor_program/onnx.cpp)
+        target_include_directories(q3_model_runtimes SYSTEM PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+        target_link_libraries(q3_model_runtimes PRIVATE ${ONNXRUNTIME_LIBRARY})
+        target_compile_definitions(q3_cpp INTERFACE Q3_WITH_ONNXRUNTIME)
+        message(STATUS "Model runtime: ONNX (${ONNXRUNTIME_LIBRARY})")
+    endif()
+    target_link_libraries(q3_cpp INTERFACE q3_model_runtimes)
+endif()
+
 # FFTW's include directory is whatever prefix happens to hold fftw3.h, and on a
 # package-manager install that is the manager's entire include tree
 # (/opt/homebrew/include, /usr/local/include). Added as a plain -I it precedes
@@ -433,6 +495,19 @@ if(Q3_WITH_OPENMP)
                 "-DQ3_WITH_OPENMP=OFF to stop asking.")
         endif()
     endif()
+endif()
+
+# One process, one OpenMP runtime. Some libtorch distributions ship a private
+# copy (the PyTorch wheels for macOS do), which libtorch loads beside the one Q3
+# links; the second to initialise aborts the run ("OMP: Error #15"). Refuse the
+# combination here, where the reason can be given, rather than at the first
+# parallel region of a calculation.
+if(Q3_OPENMP_ENABLED AND Q3_TORCH_BUNDLED_OPENMP)
+    message(FATAL_ERROR
+        "Q3_WITH_TORCHSCRIPT=ON with a libtorch that bundles its own OpenMP runtime "
+        "(${Q3_TORCH_BUNDLED_OPENMP}) while Q3 links another one. Two OpenMP runtimes in one "
+        "process abort at run time. Either pass -DQ3_WITH_OPENMP=OFF, or use a libtorch built "
+        "against the OpenMP runtime Q3 links.")
 endif()
 
 # The hot loops carry `#pragma omp` directives unconditionally, which is what
@@ -832,6 +907,10 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_3_representation/basis/planewave/internal/test_miller_index_lookup.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/fft/test_pair.cpp
         tests/unit/layer_3_representation/basis/planewave/test_structure_factor_calculator_serial.cpp
+        tests/unit/layer_3_representation/basis/planewave/test_density_gradient_operator.cpp
+        tests/unit/layer_3_representation/basis/planewave/density_grid_table/test_full_sphere.cpp
+        tests/unit/layer_3_representation/basis/planewave/density_grid_table/test_gamma_point.cpp
+        tests/unit/layer_3_representation/basis/planewave/density_grid_table/test_factory.cpp
         tests/unit/layer_3_representation/quantum_system/kohn_sham/planewave/test_init.cpp
         tests/unit/layer_3_representation/pseudopotential/planewave/test_kleinman_bylander_projector_set.cpp
         tests/unit/layer_3_representation/pseudopotential/planewave/test_projector_set_builder_serial.cpp
@@ -885,14 +964,50 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_4_computation/effective_potential/internal/dispersion/test_factory.cpp
         tests/unit/layer_4_computation/effective_potential/internal/electrostatic/test_ewald_summation.cpp
         tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/test_factory.cpp
-        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/test_libxc.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/internal/test_grid.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/kinetic_energy_density/test_detached.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/test_libxc.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/test_libxc.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/test_registry.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/test_summed.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/test_factory.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/test_init.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/test_model_asset.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/test_named_tensor_set.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/energy_model/test_factory.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/energy_model/test_gradient_exported.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/feature_builder/test_uniform_grid.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/model_runtime/test_onnx.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/model_runtime/test_torchscript.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/tensor_program/test_onnx.cpp
         tests/unit/layer_4_computation/effective_potential/internal/hubbard/test_hubbard.cpp
         tests/unit/layer_4_computation/effective_potential/internal/hubbard/test_hubbard_ortho_atomic.cpp
         tests/unit/layer_4_computation/effective_potential/internal/hubbard/test_hubbard_occupation_mixer.cpp
         tests/unit/layer_4_computation/effective_potential/internal/hubbard/test_hubbard_seeding.cpp
         tests/unit/layer_4_computation/effective_potential/planewave/test_result.cpp
+        tests/unit/layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/test_core_corrected.cpp
+        tests/unit/layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/test_factory.cpp
+        tests/unit/layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/test_valence.cpp
+        tests/unit/layer_4_computation/effective_potential/planewave/internal/test_exchange_correlation_evaluation.cpp
         tests/unit/layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/test_factory.cpp
         tests/unit/layer_4_computation/flavors/test_non_self_consistent_field.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/test_accumulator.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/test_von_weizsaecker.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/estimate/test_von_weizsaecker_shifted.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/estimate/test_thomas_fermi_weizsaecker.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_factory.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_null.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_computed.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_refusing.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_checkpoint.cpp
+        tests/unit/layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/test_own.cpp
+        tests/unit/layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/test_replacing.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/test_assigned_serial.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/test_null.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/test_factory.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/kinetic_potential_term/test_assigned_gpu.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/kinetic_potential/test_null.cpp
+        tests/unit/layer_4_computation/diagonalizer/planewave/internal/kinetic_potential/test_assigned.cpp
         tests/unit/layer_4_computation/flavors/test_self_consistent_field.cpp
         tests/unit/layer_4_computation/flavors/test_verification.cpp
         tests/unit/layer_4_computation/iterator/test_config.cpp
@@ -907,6 +1022,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_4_computation/iterator/internal/smearing/test_fermi_dirac.cpp
         tests/unit/layer_4_computation/iterator/internal/smearing/test_marzari_vanderbilt.cpp
         tests/unit/layer_4_computation/iterator/internal/mixing/reciprocal_space/test_broyden.cpp
+        tests/unit/layer_4_computation/iterator/internal/mixing/reciprocal_space/test_linear.cpp
         tests/unit/layer_4_computation/iterator/internal/mixing/preconditioner/test_kerker.cpp
         tests/unit/layer_4_computation/iterator/internal/mixing/preconditioner/test_local_thomas_fermi.cpp
         tests/unit/layer_4_computation/iterator/internal/mixing/preconditioner/test_factory.cpp
@@ -915,6 +1031,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_4_computation/iterator/kohn_sham/planewave/internal/test_memory_estimate.cpp
         tests/unit/layer_4_computation/iterator/kohn_sham/test_factory.cpp
         tests/unit/layer_4_computation/charge_density/planewave/test_init.cpp
+        tests/unit/layer_4_computation/charge_density/planewave/test_brillouin_zone_sum_symmetrizer.cpp
         tests/unit/layer_4_computation/charge_density/planewave/internal/test_accumulator.cpp
         tests/unit/layer_4_computation/charge_density/planewave/internal/test_accumulator_gpu.cpp
         tests/unit/layer_4_computation/fermi_energy/planewave/test_fermi_energy.cpp
@@ -950,6 +1067,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/io/pseudopotential/test_loader.cpp
         tests/unit/io/pseudopotential/test_pseudopotential_format_registry.cpp
         tests/unit/io/mean_field_export/test_factory.cpp
+        tests/unit/io/mean_field_export/test_record_and_export.cpp
         tests/unit/io/mean_field_export/berkeleygw/test_header.cpp
         tests/unit/io/mean_field_export/berkeleygw/test_cell_symmetry.cpp
         tests/unit/io/mean_field_export/berkeleygw/test_wavefunction.cpp
@@ -977,7 +1095,12 @@ if(Q3_BUILD_TESTS)
         tests/unit/utils/test_sha256.cpp
         tests/unit/utils/test_registry.cpp
         tests/unit/utils/test_time.cpp
+        tests/unit/utils/test_join_strings.cpp
         # integration
+        tests/integration/test_exchange_correlation_functional_integration.cpp
+        tests/integration/test_kinetic_energy_density_functional_integration.cpp
+        tests/integration/test_kinetic_energy_density_functional_gpu.cpp
+        tests/integration/test_model_runtime_integration.cpp
         tests/integration/test_scf_integration.cpp
         tests/integration/test_non_self_consistent_field_integration.cpp
         tests/integration/test_cli.cpp
@@ -1051,7 +1174,8 @@ if(Q3_BUILD_TESTS)
     # filesystem, say) failed those two tests while the binary was fine.
     target_compile_definitions(q3_tests PRIVATE
         EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples"
-        Q3_BINARY_DIR="${CMAKE_BINARY_DIR}")
+        Q3_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        Q3_MACHINE_LEARNED_FIXTURES_DIRECTORY="${CMAKE_SOURCE_DIR}/tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/fixtures")
     target_compile_options(q3_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
     include(GoogleTest)
@@ -1064,13 +1188,16 @@ if(Q3_BUILD_TESTS)
             tests/unit/layer_0_core/execution/test_mpi_execution_policy.cpp
             tests/unit/layer_3_representation/basis/planewave/internal/fft/test_fft_grid_sticks.cpp
             tests/unit/layer_4_computation/diagonalizer/planewave/internal/subspace_manager/test_serial.cpp
+            tests/unit/layer_4_computation/paw/one_center/test_scf_terms_mpi.cpp
             tests/test_main.cpp
         )
         target_link_libraries(q3_tests_mpi PRIVATE q3_cpp GTest::gtest MPI::MPI_CXX)
         target_include_directories(q3_tests_mpi PRIVATE
             ${googletest_SOURCE_DIR}/googletest/include
             ${CMAKE_SOURCE_DIR}/tests/unit)
-        target_compile_definitions(q3_tests_mpi PRIVATE Q3_WITH_MPI)
+        target_compile_definitions(q3_tests_mpi PRIVATE
+            Q3_WITH_MPI
+            EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples")
         target_compile_options(q3_tests_mpi PRIVATE -Wall -Wextra -Wno-unused-parameter)
         message(STATUS "MPI tests target: q3_tests_mpi (run with mpirun -np N ./build/q3_tests_mpi)")
     endif()

@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
-from q3.binary import _find_results_json, run_q3, run_q3_utility
+from q3.binary import find_results_json, run_q3, run_q3_utility
 from q3.errors import Q3RuntimeError, SCFNotConvergedError, diagnostic_code, first_error_line
 
 
@@ -21,7 +21,7 @@ def test_find_results_json_prefers_canonical_prefixed_name(tmp_path):
     canonical_path.write_text("{}\n")
     compatibility_path.write_text("{}\n")
 
-    assert _find_results_json(input_path) == canonical_path
+    assert find_results_json(input_path) == canonical_path
 
 
 def test_find_results_json_accepts_legacy_unprefixed_name(tmp_path):
@@ -33,7 +33,7 @@ def test_find_results_json_accepts_legacy_unprefixed_name(tmp_path):
     compatibility_path = output_directory / "results.json"
     compatibility_path.write_text("{}\n")
 
-    assert _find_results_json(input_path) == compatibility_path
+    assert find_results_json(input_path) == compatibility_path
 
 
 # ── Non-convergence ──────────────────────────────────────────────────────────

@@ -111,7 +111,41 @@ PAW dispatch is explicit and never falls through to NC/US behavior.
 
 -   [x] **[M]** **Validate ultrasoft LSDA vs QE** — done 2026-08-08 with GBRV `fe_pbe_v1.5`, the only magnetic ultrasoft dataset available. It found the path was _broken_, not merely unvalidated: 0.0144 μB and 473 meV/atom off, now **2.2482 μB** and **0.06 meV/atom** against QE
 -   [x] **[M]** **Split GGA vs LDA** effective-potential paths into separate calculator classes + factory — done: `requires_density_gradient()` is now consulted only by two factories, `create_exchange_correlation_potential_calculator()` (effective potential; local-density vs gradient-corrected V_xc strategies under `effective_potential/planewave/internal/exchange_correlation_potential/`) and `create_exchange_correlation_gradient_stress_calculator()` (stress; Null object for local functionals under `stress_tensor/planewave/internal/exchange_correlation_gradient/`). NLCC subclassing kept on its own axis via `ExchangeCorrelationStressDensitySource`. Gate met: PZ, PBE and Ni-LSDA-PBE runs bit-identical to the pre-decomposition build (every results-JSON numeric incl. stress, plus `charge-density.dat` and `effective-potential.q3cp` bytes, under deterministic FFT planning)
--   [ ] **[L]** **Advanced functionals & smearing** — meta-GGA, non-collinear
+-   [ ] **[L]** **Advanced functionals & smearing** — non-collinear
+-   [ ] **[M]** **Meta-GGAs: the core correction and the stress** — r2SCAN, SCAN, TPSS and
+        any pair of LibXC meta-GGAs run self-consistently
+        ([FUNCTIONALITY.md](FUNCTIONALITY.md) §1.3); still to do:
+        (a) decide the kinetic energy density of a nonlinear core correction's charge. Q3
+        gives it its von Weizsäcker share, pw.x none; on the ONCV `Si.upf` the two differ
+        by 17 mRy with r2SCAN, and with the share removed they agree to 1e-8 Ry. pw.x's
+        convention would also make (b) unnecessary;
+        (b) with the share kept, the core-correction force lacks the share's term: it takes
+        the valence potential, in which the share's von Weizsäcker part of the valence
+        density enters with the opposite sign. On displaced two-atom silicon with r2SCAN
+        and `Si.upf` the force is 3.4e-4 Ry/bohr off a difference of the energy (1.3e-7
+        without a core correction). Skala reads τ through the same evaluation and has the
+        same term missing;
+        (c) the stress: the kinetic-energy-density part of the strain derivative, which is
+        recorded under `runtime_log.incomplete` today
+-   [ ] **[M]** **Machine-learned functionals: what the interface does not carry yet** — what
+        exists is in [FUNCTIONALITY.md](FUNCTIONALITY.md) §1.3; a functional that is not
+        point-by-point still lacks:
+        (a) an ahead-of-time compiled `torch.export` model runtime, since PyTorch has
+        deprecated TorchScript (it is a `MachineLearnedTensorProgram`, like ONNX's);
+        (b) `model.functional` arguments for the model file and its pinned SHA-256, and the
+        functional's model digest in `results.json` provenance;
+        (c) a device kernel for the `−½∇·(v_τ∇ψ)` term of a functional of the kinetic energy
+        density: a GPU run applies it on the host, after a device synchronization;
+        (d) a strain derivative, so the stress tensor and cell relaxation work — today a run
+        skips the stress and records why under `runtime_log.incomplete.stress`;
+        (e) PAW datasets, whose one-center terms evaluate the functional on radial grids, and
+        ultrasoft datasets with a functional that reads τ, whose augmentation part of τ is
+        missing;
+        (f) a density grid distributed over MPI ranks (one rank per k-point pool is required)
+        and evaluation on the GPU;
+        (g) dispersion parameters chosen by the functional: `d3bj` carries PBE's damping
+        parameters only, so a functional made to be used with another D3 parameter set
+        cannot have its dispersion correction yet
 -   [ ] **[S]** **`occupations = 'from_input'`** — fixed per-band (and per-spin) occupations
         read from QE's `OCCUPATIONS` card; the card is refused at parse
         time today. Needs an `InputData` occupation table, a fixed-occupation scheme that
@@ -816,9 +850,14 @@ subspace path. Remaining work:
 -   [ ] **[L]** **PAW performance tuning** — the matched copper profile measures smooth
         augmentation at about 1 ms per SCF iteration and post-SCF PAW stress augmentation
         at about 108 ms. The PAW one-center refresh has a 62.3 ms median and accounts for
-        nearly all of density construction. Split its angular-quadrature, radial-integration,
-        and D-matrix phases, then cache proven invariant work before considering a lower
-        correction frequency.
+        nearly all of density construction. It is now divided over ranks and threads
+        (2026-11-30), which leaves the cost of one atom as it was: about 23 ms for a
+        silicon atom under a gradient-corrected functional on one M1 Max core. Split its
+        angular-quadrature, radial-integration, and D-matrix phases, then cache proven
+        invariant work before considering a lower correction frequency. Also open:
+        decide from more than one cell whether the occupancy-residual exit condition can be loosened now that the
+        occupancies are mixed (KNOWN-ISSUES.md, "PAW on-site occupancies are mixed with
+        the density").
 -   [ ] **[L]** **Parallelization documentation** — document the strategy alongside the
         layered architecture (k-point MPI, band parallelism, G-vector parallelism, GPU
         offloading); much of this now exists in code but not in the architecture docs.
@@ -1471,6 +1510,27 @@ dftd3_threebody=.false.` and ignoring what the file said, so `vdw_corr='dft-d3'`
         convention", and there are now ~79 `init.hpp` files). Either update AGENTS.md to
         bless the `init.hpp`-as-package-entry convention, or commit to the rename — but
         stop drifting between the two.
+-   [ ] **[M]** **One folder-and-file layout, everywhere, with no exceptions** — the
+        exchange-correlation, kinetic-energy-density and Skala folders now follow the
+        rules AGENTS.md § File Organization states; the rest of the tree predates them.
+        Settle each rule in writing, then bring every folder under it and add a
+        pre-commit check so it cannot drift again:
+        (a) `init.hpp` (the interface), `factory.hpp` (one per concept, the execution
+        target an argument), and one file per implementation, named by what sets it
+        apart, domain word first and target last — and what `init.hpp` holds when a
+        folder has a single concrete class (this is the open `init.hpp` item above);
+        (b) `internal/`: exactly what goes in it, and whether "not a variant" or "used
+        by nobody else" is the test, since the two disagree for files other folders
+        include;
+        (c) registries: one shape (`registry.hpp` beside a `registry/` folder with `functional.hpp`,
+        `request.hpp`) for every registry core offers add-ons;
+        (d) the remaining rules: when a concept gets a folder, `planewave/` beside
+        `internal/`, where data types passed between components live.
+        Known exceptions to remove: the two `factory_gpu.hpp` files and the flat
+        `starting_subspace_solver_provider_*` family under `hamiltonian_applicator/`,
+        the flat `…/model_runtime/registry.hpp` and `paw/one_center/convention/registry.hpp`,
+        and `hamiltonian_applicator/` itself, which sits inside the diagonalizer though
+        the charge density, the iterator and the GPU entry points use it.
 -   [ ] **[L]** **Retire dynamic type queries** — replace `dynamic_cast`, ultrasoft/PAW
         downcasts, `as_ultrasoft()`/`as_paw()` and `has_*()` flag branching with
         per-physics classes (AGENTS.md § Calculator Design). The

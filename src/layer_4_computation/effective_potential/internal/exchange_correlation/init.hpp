@@ -1,238 +1,125 @@
 #pragma once
 
 /**
- * Exchange-correlation functional interface.
+ * XCFunctional — the exchange-correlation energy as a functional of fields on the cell.
  *
- * Supports both built-in functionals (PZ LDA) and LibXC-based functionals
- * (600+ LDA/GGA functionals).
- * Supports both unpolarized (number_of_spin_components=1) and spin-polarized
- * (number_of_spin_components=2) calculations.
+ * One method defines a functional: evaluate(). It is handed an
+ * ExchangeCorrelationEvaluation, from which it *pulls* the fields it depends on
+ * (the density, its gradient, the grid) and to which it *pushes* the derivatives
+ * of its energy with respect to them. Nothing here says how a functional
+ * computes; that is the whole point of the base:
+ *
+ *   XCFunctional
+ *    ├─ semilocal/                                the value at a point depends on that point alone
+ *    │   ├─ SemilocalExchangeCorrelationFunctional    point by point (LibXC: LDA, GGA)
+ *    │   └─ MetaGGAExchangeCorrelationFunctional      reads τ too (LibXC: meta-GGA)
+ *    ├─ MachineLearnedExchangeCorrelationFunctional   features → model → derivatives
+ *    └─ SummedExchangeCorrelationFunctional       a base functional plus corrections
+ *
+ * A consumer that can only work with a point-by-point functional -- the PAW
+ * one-center terms on their radial grids, the gradient-correction stress --
+ * asks for pointwise(). The base refuses with the functional's name and the
+ * reason, so a PAW run with a functional coupling distant points stops with one
+ * clear message, and the stress is skipped before it asks, with the reason
+ * missing_stress_term() gives. No consumer tests what kind of functional it was
+ * given.
+ *
+ * Units are Q3's runtime ones: energies in Rydberg, lengths in bohr, densities in
+ * electrons per bohr³.
  */
 
-#include <cassert>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #include "layer_0_core/types/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
 
 namespace q3 {
 
-/// Abstract base class for XC functionals.
+/// Abstract base class for exchange-correlation functionals.
 class XCFunctional {
   public:
     virtual ~XCFunctional() = default;
 
-    /// Compute XC potential and energy density (LDA interface, unpolarized).
-    virtual void compute(const std::vector<Real>& density,
-                         std::vector<Real>& xc_potential,
-                         std::vector<Real>& xc_energy_density) const = 0;
+    /**
+     * Evaluate the functional once.
+     *
+     * Returns the exchange-correlation energy of the grid points this process
+     * owns, in Rydberg, and adds the matching derivatives to `evaluation`. The
+     * call is additive on both sides -- it never resets what `evaluation` already
+     * holds -- so several functionals can be evaluated into one potential.
+     */
+    [[nodiscard]] virtual Real evaluate(ExchangeCorrelationEvaluation& evaluation) const = 0;
 
     /**
-     * Compute XC potential and energy density (LDA interface, spin-polarized).
-     * density_up/density_down are spin-up/spin-down densities.
-     * xc_potential_up/xc_potential_down are the spin-resolved XC potentials.
-     * xc_energy_density is the XC energy density (per unit volume, evaluated at total density).
+     * This functional in its point-by-point form.
+     *
+     * Refused here: only a functional whose value at a point depends on that
+     * point alone can have one, and such a functional overrides this. The PAW
+     * one-center terms ask for it; so does the stress tensor, which a run skips
+     * before it asks (missing_stress_term()).
      */
-    virtual void compute_spin(const std::vector<Real>& density_up,
-                              const std::vector<Real>& density_down,
-                              std::vector<Real>& xc_potential_up,
-                              std::vector<Real>& xc_potential_down,
-                              std::vector<Real>& xc_energy_density) const {
-        /**
-         * This default body is refused rather than reached: a spin-polarized calculation
-         * using a functional that did not override compute_spin() would silently
-         * produce wrong physics (LDA-unpolarized result for a spin-polarized input).
-         */
-        throw std::logic_error(
-            "compute_spin() not overridden: this exchange-correlation functional has no "
-            "spin-polarized form, but the run is spin-polarized. The unpolarized body would "
-            "return an unpolarized result for a polarized density -- wrong physics that "
-            "converges and prints a plausible number. This was an assert, which a release "
-            "build compiles out.");
-        (void)density_up;
-        (void)density_down;
-        (void)xc_potential_up;
-        (void)xc_potential_down;
-        (void)xc_energy_density;
+    [[nodiscard]] virtual const PointwiseExchangeCorrelation& pointwise() const {
+        throw std::runtime_error(
+            "The exchange-correlation functional '" + name() +
+            "' has no point-by-point form, which the PAW one-center terms need: use "
+            "norm-conserving pseudopotentials with it.");
     }
 
-    /// Whether this is a GGA functional (needs gradients).
-    [[nodiscard]] virtual bool requires_density_gradient() const {
+    /**
+     * Whether evaluate() reads the kinetic energy density.
+     *
+     * The run asks once, when it starts: its τ-source factory
+     * (create_planewave_kinetic_energy_density_source()) gives a
+     * functional that reads τ a source built from the orbitals, and with it the
+     * Hamiltonian term −½∇·(v_τ∇ψ), and any other functional the null source.
+     *
+     * A functional that answers true pushes a τ derivative from every
+     * evaluate(), zero where its energy does not depend on τ: the run then
+     * applies that v_τ, and has no other way to learn that the functional reads τ.
+     */
+    [[nodiscard]] virtual bool reads_kinetic_energy_density() const {
         return false;
     }
 
     /**
-     * The spin mode this functional was constructed for: 1 or 2.
-     *
-     * A LibXC handle is initialized once for a fixed mode and cannot be used in
-     * the other — a polarized handle driven through `compute()` misreads the
-     * interleaved (ρ↑, ρ↓) array it expects, and returns numbers that are
-     * finite, plausible and wrong. Callers that pick between the unpolarized
-     * and spin-polarized routines must branch on this rather than on how many
-     * densities they happen to hold.
+     * The force term this functional leaves out of the forces a run computes,
+     * and why; none when the forces are complete. A functional whose energy
+     * depends on the atomic positions other than through the density has such
+     * a term unless it differentiates that dependence completely.
      */
-    [[nodiscard]] virtual int number_of_spin_components() const {
-        return 1;
+    [[nodiscard]] virtual std::optional<std::string> missing_force_term() const {
+        return std::nullopt;
     }
 
     /**
-     * Compute XC potential and energy density (GGA interface, unpolarized).
-     * gradient_density_squared[i] = |∇ρ|² at grid point i.
+     * The name of the dispersion-correction parameter set this functional is
+     * meant to be used with ("pbe", "b3lyp5", ...): the damping parameters of
+     * a D3 correction are fitted to one functional and are wrong for any
+     * other. None when the functional names no set. The dispersion factory
+     * (create_dispersion_calculator()) asks, and refuses a correction whose
+     * parameters are not the ones named here.
      */
-    virtual void compute_gradient_corrected(const std::vector<Real>& density,
-                                            const std::vector<Real>& gradient_density_squared,
-                                            std::vector<Real>& xc_potential,
-                                            std::vector<Real>& gradient_correction_density,
-                                            std::vector<Real>& xc_energy_density) const {
-        /**
-         * This default body is refused rather than reached: a GGA calculation using a
-         * functional that did not override compute_gradient_corrected() would silently fall back
-         * to LDA, producing numerically wrong results with no error.
-         */
-        throw std::logic_error(
-            "compute_gradient_corrected() not overridden: this exchange-correlation functional "
-            "has no gradient-corrected form, but the run selected a GGA. Falling through would "
-            "silently evaluate the functional at LDA level. This was an assert, which a release "
-            "build compiles out.");
-        (void)density;
-        (void)gradient_density_squared;
-        (void)xc_potential;
-        (void)gradient_correction_density;
-        (void)xc_energy_density;
+    [[nodiscard]] virtual std::optional<std::string> dispersion_parameter_set() const {
+        return std::nullopt;
     }
 
     /**
-     * Compute XC potential and energy density (GGA interface, spin-polarized).
-     * grho2_uu = |∇ρ↑|², grho2_ud = ∇ρ↑·∇ρ↓, grho2_dd = |∇ρ↓|²
+     * Why no stress tensor can be computed with this functional; none when one
+     * can. The stress's exchange-correlation terms are written for a functional
+     * evaluated point by point, so a functional without that form (pointwise()
+     * refuses) has no stress until it brings a strain derivative of its own: the
+     * default says so, and a point-by-point functional overrides it.
      */
-    virtual void compute_gradient_corrected_spin(const std::vector<Real>& density_up,
-                                                 const std::vector<Real>& density_down,
-                                                 const std::vector<Real>& grho2_uu,
-                                                 const std::vector<Real>& grho2_ud,
-                                                 const std::vector<Real>& grho2_dd,
-                                                 std::vector<Real>& xc_potential_up,
-                                                 std::vector<Real>& xc_potential_down,
-                                                 std::vector<Real>& gradient_correction_up_up,
-                                                 std::vector<Real>& gradient_correction_up_down,
-                                                 std::vector<Real>& gradient_correction_down_down,
-                                                 std::vector<Real>& xc_energy_density) const {
-        /**
-         * This default body is refused rather than reached: a spin-polarized GGA calculation
-         * using a functional that did not override compute_gradient_corrected_spin() would silently
-         * produce wrong physics.
-         */
-        throw std::logic_error(
-            "compute_gradient_corrected_spin() not overridden: this exchange-correlation "
-            "functional has no spin-polarized gradient-corrected form, but the run is both. "
-            "This was an assert, which a release build compiles out.");
-        (void)density_up;
-        (void)density_down;
-        (void)grho2_uu;
-        (void)grho2_ud;
-        (void)grho2_dd;
-        (void)xc_potential_up;
-        (void)xc_potential_down;
-        (void)gradient_correction_up_up;
-        (void)gradient_correction_up_down;
-        (void)gradient_correction_down_down;
-        (void)xc_energy_density;
+    [[nodiscard]] virtual std::optional<std::string> missing_stress_term() const {
+        return "the exchange-correlation functional '" + name() +
+               "' has no point-by-point form, which the stress tensor's exchange-correlation "
+               "terms need";
     }
 
-    /**
-     * Compute XC kernel f_xc(r) = d²E_xc/dρ² for DFPT linear response.
-     * Default: compute via numerical differentiation of V_xc.
-     */
-    virtual void
-    compute_exchange_correlation_kernel(const std::vector<Real>& density,
-                                        std::vector<Real>& exchange_correlation_kernel) const {
-        int number_of_grid_points = static_cast<int>(density.size());
-        exchange_correlation_kernel.resize(number_of_grid_points);
-        constexpr Real delta = 1e-6;
-        std::vector<Real> density_plus(number_of_grid_points), density_minus(number_of_grid_points);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            density_plus[grid_index] = std::max(density[grid_index] + delta, delta);
-            density_minus[grid_index] = std::max(density[grid_index] - delta, delta);
-        }
-        std::vector<Real> vxc_p(number_of_grid_points), vxc_m(number_of_grid_points),
-            exc_p(number_of_grid_points), exc_m(number_of_grid_points);
-        compute(density_plus, vxc_p, exc_p);
-        compute(density_minus, vxc_m, exc_m);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            exchange_correlation_kernel[grid_index] =
-                (vxc_p[grid_index] - vxc_m[grid_index]) /
-                (density_plus[grid_index] - density_minus[grid_index]);
-        }
-    }
-
-    /**
-     * Compute spin-resolved XC kernel for LSDA.
-     */
-    virtual void compute_fxc_spin(const std::vector<Real>& density_up,
-                                  const std::vector<Real>& density_down,
-                                  std::vector<Real>& fxc_uu,
-                                  std::vector<Real>& fxc_ud,
-                                  std::vector<Real>& fxc_dd) const {
-        int number_of_grid_points = static_cast<int>(density_up.size());
-        fxc_uu.resize(number_of_grid_points);
-        fxc_ud.resize(number_of_grid_points);
-        fxc_dd.resize(number_of_grid_points);
-        constexpr Real delta = 1e-6;
-
-        std::vector<Real> density_up_plus(number_of_grid_points),
-            density_up_minus(number_of_grid_points);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            density_up_plus[grid_index] = std::max(density_up[grid_index] + delta, delta);
-            density_up_minus[grid_index] = std::max(density_up[grid_index] - delta, delta);
-        }
-        std::vector<Real> xc_potential_up_plus(number_of_grid_points),
-            xc_potential_up_minus(number_of_grid_points),
-            xc_potential_down_plus(number_of_grid_points),
-            xc_potential_down_minus(number_of_grid_points),
-            xc_energy_density(number_of_grid_points);
-        compute_spin(density_up_plus,
-                     density_down,
-                     xc_potential_up_plus,
-                     xc_potential_down_plus,
-                     xc_energy_density);
-        compute_spin(density_up_minus,
-                     density_down,
-                     xc_potential_up_minus,
-                     xc_potential_down_minus,
-                     xc_energy_density);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            fxc_uu[grid_index] =
-                (xc_potential_up_plus[grid_index] - xc_potential_up_minus[grid_index]) /
-                (density_up_plus[grid_index] - density_up_minus[grid_index]);
-            fxc_ud[grid_index] =
-                (xc_potential_down_plus[grid_index] - xc_potential_down_minus[grid_index]) /
-                (density_up_plus[grid_index] - density_up_minus[grid_index]);
-        }
-
-        std::vector<Real> density_down_plus(number_of_grid_points),
-            density_down_minus(number_of_grid_points);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            density_down_plus[grid_index] = std::max(density_down[grid_index] + delta, delta);
-            density_down_minus[grid_index] = std::max(density_down[grid_index] - delta, delta);
-        }
-        compute_spin(density_up,
-                     density_down_plus,
-                     xc_potential_up_plus,
-                     xc_potential_down_plus,
-                     xc_energy_density);
-        compute_spin(density_up,
-                     density_down_minus,
-                     xc_potential_up_minus,
-                     xc_potential_down_minus,
-                     xc_energy_density);
-        for (int grid_index = 0; grid_index < number_of_grid_points; grid_index++) {
-            fxc_dd[grid_index] =
-                (xc_potential_down_plus[grid_index] - xc_potential_down_minus[grid_index]) /
-                (density_down_plus[grid_index] - density_down_minus[grid_index]);
-        }
-    }
-
+    /// The name results and logs report this functional by.
     [[nodiscard]] virtual std::string name() const = 0;
 };
 

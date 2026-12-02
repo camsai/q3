@@ -40,6 +40,7 @@ from q3.binary import ExecutionPolicy, execution_policy_or_serial, find_binary
 from q3.errors import Q3RuntimeError
 from q3.io.output_writer import (
     extract_total_energy,
+    incomplete_derivative_reason,
     raise_if_derivative_incomplete,
     raise_if_not_converged,
 )
@@ -306,6 +307,7 @@ class Q3ASECalculator(Calculator):
         raise_if_derivative_incomplete(q3_results, properties)
 
         # Convert forces from Ry/Bohr to eV/Å.
+        derivatives = {}
         forces = q3_results.properties.atomic_forces
         forces_ry_bohr = (
             [atom.value for atom in sorted(forces.values, key=lambda atom: atom.id)]
@@ -313,9 +315,9 @@ class Q3ASECalculator(Calculator):
             else []
         )
         if forces_ry_bohr:
-            self.results["forces"] = np.array(forces_ry_bohr) * _RY_PER_BOHR_TO_EV_PER_ANG
+            derivatives["forces"] = np.array(forces_ry_bohr) * _RY_PER_BOHR_TO_EV_PER_ANG
         elif "forces" in properties:
-            self.results["forces"] = np.zeros((number_of_atoms, 3))
+            derivatives["forces"] = np.zeros((number_of_atoms, 3))
 
         # Convert stress from Q3's kbar (Nielsen-Martin convention) to ASE's
         # Voigt-order eV/Å³ (tensile-positive convention) -- see
@@ -323,4 +325,12 @@ class Q3ASECalculator(Calculator):
         stress = q3_results.properties.stress_tensor
         stress_kbar = [row.root for row in stress.value] if stress else None
         if stress_kbar and "stress" in properties:
-            self.results["stress"] = stress_kbar_to_ase_voigt(stress_kbar)
+            derivatives["stress"] = stress_kbar_to_ase_voigt(stress_kbar)
+
+        # ASE answers a later get_forces() or get_stress() from self.results without
+        # calling calculate(), so the check above, which sees only what this call asked
+        # for, never runs for a derivative stored here. One Q3 flags as incomplete is
+        # therefore never stored: asking for it later calculates again and is refused.
+        for quantity, value in derivatives.items():
+            if incomplete_derivative_reason(q3_results, quantity) is None:
+                self.results[quantity] = value

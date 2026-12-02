@@ -28,6 +28,14 @@ inline constexpr Real sqrt_pi = 1.77245385090551602729;
 inline constexpr Real sqrt2 = 1.41421356237309504880;
 inline constexpr Real degrees_to_radians = pi / 180.0;
 
+// ─── Uniform electron gas ───────────────────────────────────────────────────
+/**
+ * (3/10)(6π²)^(2/3), the Thomas-Fermi coefficient of one spin channel in Hartree:
+ * τ_TF,σ = c ρ_σ^(5/3). A literal, the double 0.3 · pow(6π², 2/3) evaluates to, so
+ * the coefficient itself does not depend on a platform's pow().
+ */
+inline constexpr Real thomas_fermi_kinetic_energy_density_coefficient = 4.557799872345596;
+
 // ─── Rydberg atomic units ───────────────────────────────────────────────────
 inline constexpr Real electron_charge_squared_rydberg = 2.0; // e² in Ry units
 inline constexpr Real spin_degeneracy = 2.0;                 // number of spins per level

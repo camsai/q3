@@ -140,7 +140,7 @@ if arguments and arguments[0] == "interpolate":
         results["properties"]["density_of_states"] = {{
             "name": "density_of_states",
             "xAxis": {{"label": "energy", "units": "Ry"}},
-            "yAxis": {{"label": "density of states", "units": "states/unitcell"}},
+            "yAxis": {{"label": "density of states", "units": "states/Ry/unitcell"}},
             "xDataArray": [0.0, 0.1],
             "yDataSeries": [[1.0, 2.0]],
             "legend": [],

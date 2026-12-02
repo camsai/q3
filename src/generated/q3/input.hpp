@@ -549,7 +549,7 @@ struct InputModel {
     std::optional<std::string> type;
     // Model subtype (e.g. 'gga'). Accepted but not consumed
     std::optional<std::string> subtype;
-    // Exchange-correlation functional, matched case-insensitively and recorded lower-cased: 'PZ' (alias 'LDA'), 'PBE', 'PBEsol', 'BLYP', 'revPBE', 'RPBE'; 'libxc:<X>:<C>' where each half is a LibXC id or a LibXC name (e.g. 'libxc:117:130' or 'libxc:gga_x_rpbe:gga_c_pbe'); or QE's 'XC-iii-jjj-kkk-lll' form. Unrecognized values throw. Omitted, the run uses the functional the pseudopotentials state, as pw.x does without input_dft; datasets that disagree, or state one Q3 does not map, are refused
+    // Exchange-correlation functional, matched case-insensitively and recorded lower-cased: 'PZ' (alias 'LDA'), 'PBE', 'PBEsol', 'BLYP', 'revPBE', 'RPBE'; the meta-GGAs 'r2SCAN', 'SCAN', 'TPSS' (norm-conserving pseudopotentials, no stress); 'libxc:<X>:<C>' where each half is a LibXC id or a LibXC name (e.g. 'libxc:117:130' or 'libxc:gga_x_rpbe:gga_c_pbe'; a pair of meta-GGAs is a meta-GGA); or QE's 'XC-iii-jjj-kkk-lll' form; or a name a build-time add-on registered, with any arguments after its first ':' passed to it. Unrecognized values throw. Omitted, the run uses the functional the pseudopotentials state, as pw.x does without input_dft; datasets that disagree, or state one Q3 does not map, are refused
     std::optional<std::string> functional;
     // Semi-empirical dispersion correction, lower-cased on parse: 'd3bj' = DFT-D3 with Becke-Johnson damping
     std::optional<InputModelDispersionEnum> dispersion;
@@ -778,7 +778,7 @@ inline void from_json(const nlohmann::json& json_input, InputMethodScfHubbardSta
 /**
  */
 struct InputMethodScfKgrid {
-    // Monkhorst-Pack grid dimensions [n1, n2, n3]
+    // Monkhorst-Pack grid dimensions [n1, n2, n3]. Used by SCF, and by NSCF when control.kpoints_list is empty; reduced to the irreducible wedge by symmetry unless control.disable_symmetry is set
     std::optional<std::vector<int64_t>> dimensions;
     // K-point grid shifts [s1, s2, s3], each 0 or 1
     std::optional<std::vector<InputMethodScfKgridShiftsItemEnum>> shifts;
@@ -1211,7 +1211,7 @@ struct InputControl {
     std::optional<std::vector<nlohmann::json>> band_path;
     // Number of k-points sampled per band-path segment
     std::optional<int64_t> band_path_points_per_segment;
-    // Explicit k-point list for NSCF calculations. Takes precedence over method.scf.kgrid when non-empty
+    // Explicit k-point list for NSCF calculations, used as written (never symmetry-reduced). Takes precedence over method.scf.kgrid when non-empty; without it an NSCF runs on method.scf.kgrid, reduced to its irreducible wedge unless control.disable_symmetry is set
     std::optional<std::vector<std::vector<double>>> kpoints_list;
     // Gaussian broadening for the density of states in Rydberg
     std::optional<double> dos_broadening;

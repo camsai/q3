@@ -267,6 +267,23 @@ class MPIExecutionPolicy : public virtual ExecutionPolicy {
         return world_size_;
     }
 
+    /// This process's rank in the world communicator.
+    int process_index() const override {
+        return world_rank_index_;
+    }
+
+    /**
+     * Over the world communicator, not the group: the callers are the ones
+     * whose data is identical on every process of the run, whichever group a
+     * process sits in. Entered even for a zero length, since skipping a
+     * collective on a local condition would leave the peers blocked.
+     */
+    void sum_over_all_processes(Real* data, int number_of_elements) const override {
+        if (world_size_ <= 1)
+            return;
+        MPI_Allreduce(MPI_IN_PLACE, data, number_of_elements, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
+
     int global_number_of_elements(int local_number_of_elements) const override {
         int total_number_of_elements = local_number_of_elements;
         if (group_size_ > 1) {

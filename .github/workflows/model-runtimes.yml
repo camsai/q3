@@ -1,0 +1,94 @@
+name: Model Runtimes (TorchScript and ONNX)
+
+# The machine-learned model runtimes are opt-in build flags (Q3_WITH_TORCHSCRIPT,
+# Q3_WITH_ONNXRUNTIME), so the main CI job never compiles them: without this job
+# the libtorch and ONNX Runtime sources and their tests would only ever be built on
+# a laptop, as the GPU binaries were before their own jobs. It builds both runtimes
+# and runs the tests that exercise them, whenever the runtimes, the functional
+# interface they plug into, or their tests change.
+
+on:
+  pull_request:
+    paths: &runtime_paths
+      - "src/layer_4_computation/effective_potential/internal/exchange_correlation/**"
+      - "tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/**"
+      - "tests/integration/test_model_runtime_integration.cpp"
+      - "tests/unit/utils/converged_silicon.hpp"
+      - "src/utils/named_factory.hpp"
+      - "src/utils/registry.hpp"
+      - "CMakeLists.txt"
+      - ".github/workflows/model-runtimes.yml"
+  push:
+    branches: [main]
+    paths: *runtime_paths
+  workflow_dispatch:
+
+jobs:
+  model-runtimes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # Pinned to the versions the runtimes were developed against.
+      TORCH_VERSION: "2.15.0"
+      ONNXRUNTIME_VERSION: "1.32.0"
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install System Dependencies
+        timeout-minutes: 10
+        run: |
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/99q3-ci >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y libfftw3-dev liblapack-dev libblas-dev libxc-dev
+
+      - name: Install libtorch (CPU) and ONNX Runtime
+        run: |
+          python -m pip install --upgrade pip
+          pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[test,build]"
+          # ONNX Runtime's NuGet package carries the C++ headers and the Linux library
+          # together; lay them out as the prefix CMakeLists.txt expects (include/, lib/).
+          curl --fail --location --silent --show-error --output onnxruntime.nupkg \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg"
+          unzip -q onnxruntime.nupkg -d onnxruntime-package
+          mkdir -p onnxruntime/include onnxruntime/lib
+          cp onnxruntime-package/build/native/include/*.h onnxruntime/include/
+          cp -P onnxruntime-package/runtimes/linux-x64/native/libonnxruntime.so* onnxruntime/lib/
+          # Binaries ask for the library by its SONAME (libonnxruntime.so.1), which the
+          # package does not ship as a file of its own. The build tree's RPATH already
+          # names this directory, so with the link in place the loader finds the library
+          # both when CMake's test discovery runs q3_tests and in the test step.
+          soname=$(objdump -p onnxruntime/lib/libonnxruntime.so | awk '/SONAME/ {print $2}')
+          if [ -n "$soname" ] && [ ! -e "onnxruntime/lib/$soname" ]; then
+            ln -s libonnxruntime.so "onnxruntime/lib/$soname"
+          fi
+          echo "ONNXRUNTIME_ROOT=${PWD}/onnxruntime" >> "$GITHUB_ENV"
+          echo "TORCH_CMAKE_DIRECTORY=$(python -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "share", "cmake", "Torch"))')" >> "$GITHUB_ENV"
+
+      - name: Configure CMake
+        run: |
+          # The PyTorch wheel carries its own OpenMP runtime; Q3's would be a second
+          # one in the same process, which CMakeLists.txt refuses. Build Q3 without it.
+          cmake -S . -B build -DQ3_BUILD_TESTS=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQ3_WITH_TORCHSCRIPT=ON \
+            -DQ3_WITH_ONNXRUNTIME=ON \
+            -DQ3_WITH_OPENMP=OFF \
+            -DTorch_DIR="${TORCH_CMAKE_DIRECTORY}" \
+            -DONNXRUNTIME_ROOT="${ONNXRUNTIME_ROOT}"
+
+      - name: Build
+        run: cmake --build build -j$(nproc) --target q3_tests
+
+      - name: Run the model-runtime tests
+        run: |
+          cd tests
+          ../build/q3_tests \
+            --gtest_filter='TorchScript*:Onnx*:MachineLearned*:GradientExported*:NamedTensorSet*:UniformGrid*:ExchangeCorrelationFunctionalRegistry*:ModelRuntime*'

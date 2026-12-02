@@ -38,17 +38,22 @@ class LinearMixer : public ReciprocalSpaceMixer {
   public:
     explicit LinearMixer(Real mixing_parameter = 0.4) : ReciprocalSpaceMixer(mixing_parameter, 0) {}
 
+    using ReciprocalSpaceMixer::mix_in_reciprocal_space;
+
     /**
      * Perform one linear mixing step in G-space.
      *
      * ρ_new = ρ_in + α · K(G) · (ρ_out - ρ_in)
      *
      * where K is the configured residual preconditioner (Kerker or local-TF if
-     * enabled, the identity otherwise).
+     * enabled, the identity otherwise). An auxiliary vector takes the same step
+     * without the preconditioner, which screens only the Coulomb response of
+     * the charge.
      */
     void mix_in_reciprocal_space(std::vector<std::vector<Complex>>& rho_in_g,
                                  const std::vector<std::vector<Complex>>& rho_out_g,
-                                 int number_of_spin_components) override {
+                                 int number_of_spin_components,
+                                 AuxiliaryMixingVector& auxiliary) override {
         int number_of_spin = static_cast<int>(rho_in_g.size());
         int number_of_g_vectors = static_cast<int>(rho_in_g[0].size());
         int smooth_g_vector_count =
@@ -68,8 +73,11 @@ class LinearMixer : public ReciprocalSpaceMixer {
                     rho_out_g[spin_index][g_index] - rho_in_g[spin_index][g_index];
             }
         }
-        last_residual_norm_ = compute_metric_dot_product(
-            raw_residual, raw_residual, number_of_spin_components, smooth_g_vector_count);
+        last_residual_norm_ =
+            compute_metric_dot_product(
+                raw_residual, raw_residual, number_of_spin_components, smooth_g_vector_count) +
+            weighted_auxiliary_residual_norm(auxiliary);
+        mix_auxiliary_linearly(auxiliary);
 
         /**
          * Apply linear mixing: ρ_new = ρ_in + α · K(G) · (ρ_out - ρ_in)

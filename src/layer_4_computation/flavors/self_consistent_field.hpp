@@ -32,6 +32,7 @@
 #include "io/quantum_system/kohn_sham/planewave/checkpoint/q3.hpp"
 #include "layer_0_core/profiling/counters.hpp"
 #include "layer_0_core/profiling/stage_timer.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
 #include "layer_4_computation/flavors/base.hpp"
 #include "layer_4_computation/iterator/factory.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/execution/kpoint_states.hpp"
@@ -39,6 +40,7 @@
 #include "layer_5_properties/forces/planewave/init.hpp"
 #include "layer_5_properties/isolated_system_correction/planewave/factory.hpp"
 #include "layer_5_properties/stress_tensor/planewave/init.hpp"
+#include "utils/join_strings.hpp"
 
 namespace q3 {
 
@@ -91,7 +93,16 @@ class SelfConsistentFieldFlavor : public Flavor {
          * export_and_record_mean_field_under_topology()'s comment. The exported
          * Vxc is the valence one, not the state's own, which includes any core
          * charge -- see valence_exchange_correlation_potential_g_of().
+         *
+         * That V_xc is a local potential, and is the whole exchange-correlation
+         * operator only for a functional that does not read the kinetic energy
+         * density: the format is asked first, and refuses otherwise (the Null
+         * exporter of a run that exports nothing accepts).
          */
+        require_exchange_correlation_the_mean_field_export_can_hold(
+            input,
+            planewave_iterator->exchange_correlation().name(),
+            planewave_iterator->exchange_correlation_operator_beyond_local_potential());
         export_and_record_mean_field_under_topology(
             planewave_iterator->execution_policy(),
             [&scf_state, &input, planewave_iterator] {
@@ -178,6 +189,7 @@ class SelfConsistentFieldFlavor : public Flavor {
             auto [total_forces, forces_contributions] = ForceCalculator::compute_forces(
                 scf_state, input.dispersion_correction, input.disable_symmetry);
             record_forces(results, total_forces, forces_contributions);
+            record_missing_force_term(results, planewave_iterator->exchange_correlation());
         }
 
         if (converged && input.compute_stress) {
@@ -204,23 +216,25 @@ class SelfConsistentFieldFlavor : public Flavor {
              * Skip when band_size > 1 to avoid out-of-bounds access on
              * distributed wavefunctions/projectors.
              */
-            bool skip_stress = (iterator->execution_policy().band_size() > 1);
-            if (!skip_stress) {
-                StageTimer stage_timer("post.stress");
-                auto [stress_total, stress_contributions] =
-                    compute_stress(scf_state,
-                                   input.nonlocal_stress_derivative_method,
-                                   input.dispersion_correction,
-                                   input.disable_symmetry);
+            const bool skip_stress = (iterator->execution_policy().band_size() > 1);
+            if (!record_missing_stress_term(results, planewave_iterator->exchange_correlation())) {
+                if (!skip_stress) {
+                    StageTimer stage_timer("post.stress");
+                    auto [stress_total, stress_contributions] =
+                        compute_stress(scf_state,
+                                       input.nonlocal_stress_derivative_method,
+                                       input.dispersion_correction,
+                                       input.disable_symmetry);
 
-                record_stress(results, stress_total, stress_contributions);
-            } else {
-                log::warn(
-                    "     Stress tensor skipped (not yet supported with G-vector distribution)");
-                record_incomplete_stress(
-                    results,
-                    "stress is not implemented when wavefunctions are distributed across an "
-                    "MPI band group, so the reported zero tensor is not a physical result");
+                    record_stress(results, stress_total, stress_contributions);
+                } else {
+                    log::warn("     Stress tensor skipped (not yet supported with G-vector "
+                              "distribution)");
+                    record_incomplete_stress(
+                        results,
+                        "stress is not implemented when wavefunctions are distributed across an "
+                        "MPI band group, so the reported zero tensor is not a physical result");
+                }
             }
         }
 
@@ -363,6 +377,43 @@ class SelfConsistentFieldFlavor : public Flavor {
             {"dispersion", atomic_forces(contributions.dispersion)},
             {"hubbard", atomic_forces(contributions.hubbard)},
         };
+        // A functional organised around atoms adds its own; no other run's record changes.
+        if (contributions.exchange_correlation) {
+            results.properties.force_contributions->emplace(
+                "exchange_correlation", atomic_forces(*contributions.exchange_correlation));
+        }
+    }
+
+    /**
+     * Name in runtime_log.incomplete the force term `functional` leaves out of
+     * the forces just recorded, if it leaves one out: the relaxation workflows
+     * refuse forces recorded as incomplete rather than move atoms on them.
+     */
+    static void record_missing_force_term(generated::Results& results,
+                                          const XCFunctional& functional) {
+        const std::optional<std::string> missing_force_term = functional.missing_force_term();
+        if (missing_force_term) {
+            log::warn("     Forces are incomplete: {}", *missing_force_term);
+            record_incomplete_forces(results, *missing_force_term);
+        }
+    }
+
+    /**
+     * Name in runtime_log.incomplete the stress term `functional` cannot supply,
+     * if it cannot supply one, and say whether it recorded one. Such a functional
+     * gets no stress at all, rather than a tensor with its share left out: the
+     * reason goes to the log and to the results, where a cell relaxation reads it
+     * and stops. The command line and the Python bindings both decide here.
+     */
+    [[nodiscard]] static bool record_missing_stress_term(generated::Results& results,
+                                                         const XCFunctional& functional) {
+        const std::optional<std::string> missing_stress_term = functional.missing_stress_term();
+        if (missing_stress_term) {
+            log::warn("     Stress tensor skipped: {}", *missing_stress_term);
+            record_incomplete_stress(results, *missing_stress_term);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -392,6 +443,12 @@ class SelfConsistentFieldFlavor : public Flavor {
         };
     }
 
+    /// Note in the results that a force term was left out, and which.
+    static void record_incomplete_forces(generated::Results& results, const std::string& reason) {
+        generated::ResultsIncomplete& incomplete = incomplete_record(results);
+        incomplete.forces = join_strings(incomplete.forces, reason);
+    }
+
     /**
      * Name a term the stress leaves out, in runtime_log.incomplete, rather than
      * only in the log: a variable-cell relaxation driven by a stress with a
@@ -399,14 +456,20 @@ class SelfConsistentFieldFlavor : public Flavor {
      * saying so, and the Python vc-relax workflow reads this and stops.
      */
     static void record_incomplete_stress(generated::Results& results, const std::string& reason) {
-        auto& incomplete = results.runtime_log.incomplete;
-        if (!incomplete) {
-            incomplete.emplace();
-        }
-        incomplete->stress = incomplete->stress ? *incomplete->stress + "; " + reason : reason;
+        generated::ResultsIncomplete& incomplete = incomplete_record(results);
+        incomplete.stress = join_strings(incomplete.stress, reason);
     }
 
   private:
+    /// runtime_log.incomplete, created the first time a derivative is recorded as incomplete.
+    static generated::ResultsIncomplete& incomplete_record(generated::Results& results) {
+        std::optional<generated::ResultsIncomplete>& incomplete = results.runtime_log.incomplete;
+        if (!incomplete) {
+            incomplete.emplace();
+        }
+        return *incomplete;
+    }
+
     /**
      * Offer the density a previous run saved under this output directory and
      * prefix (startingpot = 'file'), as each geometry of a relaxation starts

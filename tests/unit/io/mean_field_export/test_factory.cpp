@@ -108,3 +108,10 @@ TEST(NullMeanFieldExporter, NameIsNone) {
     NullMeanFieldExporter exporter;
     EXPECT_EQ(exporter.name(), "none");
 }
+
+/// Nothing is exported, so an operator beyond the local potential is nothing to refuse.
+TEST(NullMeanFieldExporter, AcceptsAnOperatorBeyondTheLocalPotential) {
+    const NullMeanFieldExporter exporter;
+    EXPECT_NO_THROW(exporter.refuse_exchange_correlation_beyond_local_potential(
+        "tpss", "the kinetic-potential term -1/2 div(v_tau grad)"));
+}

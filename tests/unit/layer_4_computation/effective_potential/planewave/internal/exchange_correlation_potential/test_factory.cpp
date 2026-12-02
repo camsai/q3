@@ -26,10 +26,10 @@ TEST(ExchangeCorrelationPotentialCalculatorFactory, LocalFunctionalResolvesToLoc
     PlanewaveBasis planewave_basis;
     Crystal crystal_structure;
     auto functional = XCFunctionalFactory::create("PZ", 1);
-    ASSERT_FALSE(functional->requires_density_gradient());
+    ASSERT_FALSE(functional->pointwise().requires_density_gradient());
 
     auto calculator = create_exchange_correlation_potential_calculator(
-        planewave_basis, crystal_structure, *functional);
+        planewave_basis, crystal_structure, functional->pointwise());
     EXPECT_NE(dynamic_cast<LocalDensityExchangeCorrelationPotentialCalculator*>(calculator.get()),
               nullptr);
     EXPECT_EQ(
@@ -42,10 +42,10 @@ TEST(ExchangeCorrelationPotentialCalculatorFactory,
     PlanewaveBasis planewave_basis;
     Crystal crystal_structure;
     auto functional = XCFunctionalFactory::create("PBE", 1);
-    ASSERT_TRUE(functional->requires_density_gradient());
+    ASSERT_TRUE(functional->pointwise().requires_density_gradient());
 
     auto calculator = create_exchange_correlation_potential_calculator(
-        planewave_basis, crystal_structure, *functional);
+        planewave_basis, crystal_structure, functional->pointwise());
     EXPECT_NE(
         dynamic_cast<GradientCorrectedExchangeCorrelationPotentialCalculator*>(calculator.get()),
         nullptr);
@@ -66,12 +66,12 @@ TEST(ExchangeCorrelationPotentialCalculatorFactory, SpinPolarizedSelectionMatche
 
     EXPECT_NE(dynamic_cast<GradientCorrectedExchangeCorrelationPotentialCalculator*>(
                   create_exchange_correlation_potential_calculator(
-                      planewave_basis, crystal_structure, *polarized_gga)
+                      planewave_basis, crystal_structure, polarized_gga->pointwise())
                       .get()),
               nullptr);
     EXPECT_NE(dynamic_cast<LocalDensityExchangeCorrelationPotentialCalculator*>(
                   create_exchange_correlation_potential_calculator(
-                      planewave_basis, crystal_structure, *polarized_lda)
+                      planewave_basis, crystal_structure, polarized_lda->pointwise())
                       .get()),
               nullptr);
 }

@@ -241,13 +241,20 @@ class SCFSolver {
             auto [total_forces, forces_contributions] = ForceCalculator::compute_forces(
                 scf_state, input_.dispersion_correction, input_.disable_symmetry);
             SelfConsistentFieldFlavor::record_forces(results, total_forces, forces_contributions);
+            SelfConsistentFieldFlavor::record_missing_force_term(results,
+                                                                 iterator->exchange_correlation());
 
-            auto [stress_total, stress_contributions] =
-                compute_stress(scf_state,
-                               input_.nonlocal_stress_derivative_method,
-                               input_.dispersion_correction,
-                               input_.disable_symmetry);
-            SelfConsistentFieldFlavor::record_stress(results, stress_total, stress_contributions);
+            // The command line's rule, from the same method: no strain derivative, no stress.
+            if (!SelfConsistentFieldFlavor::record_missing_stress_term(
+                    results, iterator->exchange_correlation())) {
+                auto [stress_total, stress_contributions] =
+                    compute_stress(scf_state,
+                                   input_.nonlocal_stress_derivative_method,
+                                   input_.dispersion_correction,
+                                   input_.disable_symmetry);
+                SelfConsistentFieldFlavor::record_stress(
+                    results, stress_total, stress_contributions);
+            }
         }
 
         const auto& eigenvalue_matrix = iterator->eigenvalues();

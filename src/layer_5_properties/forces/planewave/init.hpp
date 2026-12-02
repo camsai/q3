@@ -23,6 +23,8 @@
 
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -83,8 +85,8 @@ struct ForceCalculator {
          * factory resolves the scheme ("none" contributes exact zeros), so
          * no per-scheme branching happens here.
          */
-        auto dispersion_calculator =
-            create_dispersion_calculator(dispersion_correction, crystal_structure);
+        auto dispersion_calculator = create_dispersion_calculator(
+            dispersion_correction, *scf_state.exchange_correlation, crystal_structure);
         std::vector<Vector3D> dispersion_forces = dispersion_calculator->compute_gradients().forces;
         bool has_dispersion = dispersion_calculator->name() != "none";
 
@@ -143,6 +145,7 @@ struct ForceCalculator {
             pseudopotential_contributions.augmentation,
             dispersion_forces,
             pseudopotential_contributions.hubbard,
+            exchange_correlation_forces(scf_state.exchange_correlation_position_derivative),
             scf_state.quantum_system().pseudopotential_basis().has_nonlinear_core_correction(),
             scf_state.quantum_system().has_ultrasoft(),
             has_dispersion,
@@ -151,6 +154,25 @@ struct ForceCalculator {
     }
 
   private:
+    /**
+     * −∂E_xc/∂R_a: the force a functional organised around atoms exerts at a
+     * fixed density, beside the Hellmann-Feynman terms. A functional of the
+     * density alone has no such term, so neither the sum nor the record below
+     * has anything to add.
+     */
+    [[nodiscard]] static std::optional<std::vector<Vector3D>>
+    exchange_correlation_forces(const std::optional<std::vector<Vector3D>>& position_derivative) {
+        if (!position_derivative) {
+            return std::nullopt;
+        }
+        std::vector<Vector3D> forces;
+        forces.reserve(position_derivative->size());
+        for (const Vector3D& derivative : *position_derivative) {
+            forces.push_back(derivative * -1.0);
+        }
+        return forces;
+    }
+
     static std::pair<std::vector<Vector3D>, AtomicForcesContributions>
     assemble_total(const Crystal& crystal_structure,
                    int number_of_atoms,
@@ -161,6 +183,7 @@ struct ForceCalculator {
                    const std::vector<Vector3D>& augmentation_forces,
                    const std::vector<Vector3D>& dispersion_forces,
                    const std::vector<Vector3D>& hubbard_forces,
+                   const std::optional<std::vector<Vector3D>>& exchange_correlation_forces,
                    bool has_nonlinear_core_correction,
                    bool has_augmentation,
                    bool has_dispersion,
@@ -176,6 +199,12 @@ struct ForceCalculator {
                     augmentation_forces[atom_index][direction] +
                     dispersion_forces[atom_index][direction] +
                     hubbard_forces[atom_index][direction];
+            }
+        }
+        if (exchange_correlation_forces) {
+            for (std::size_t atom_index = 0; atom_index < exchange_correlation_forces->size();
+                 atom_index++) {
+                total_forces[atom_index] += (*exchange_correlation_forces)[atom_index];
             }
         }
 
@@ -236,6 +265,17 @@ struct ForceCalculator {
                           hubbard_forces[atom_index].z);
             }
         }
+        if (exchange_correlation_forces) {
+            for (std::size_t atom_index = 0; atom_index < exchange_correlation_forces->size();
+                 atom_index++) {
+                const Vector3D& force = (*exchange_correlation_forces)[atom_index];
+                log::info("       atom {:2d} XC:       {:12.8f}  {:12.8f}  {:12.8f}",
+                          atom_index + 1,
+                          force.x,
+                          force.y,
+                          force.z);
+            }
+        }
         log::info("");
         log::info("     Force contributions (diagonal RMS, Ry/bohr):");
         auto compute_root_mean_square = [&](const std::vector<Vector3D>& forces_vector) -> Real {
@@ -273,6 +313,7 @@ struct ForceCalculator {
         contributions.augmentation = augmentation_forces;
         contributions.dispersion = dispersion_forces;
         contributions.hubbard = hubbard_forces;
+        contributions.exchange_correlation = exchange_correlation_forces;
 
         return {total_forces, contributions};
     }

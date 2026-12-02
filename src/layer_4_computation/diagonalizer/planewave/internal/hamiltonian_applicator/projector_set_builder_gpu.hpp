@@ -108,15 +108,8 @@ class GPUProjectorSetBuilder : public ProjectorSetBuilder {
         }
         std::optional<StageTimer> stage_timer(std::in_place, "setup.projectors.device.factors");
 
-        const Matrix3x3& reciprocal_lattice_vectors =
-            crystal_structure_.reciprocal_lattice_vectors();
-        Vector3D kpoint_cartesian;
-        for (int dimension = 0; dimension < 3; dimension++) {
-            kpoint_cartesian[dimension] =
-                kpoint_crystal_coordinates.x * reciprocal_lattice_vectors[0][dimension] +
-                kpoint_crystal_coordinates.y * reciprocal_lattice_vectors[1][dimension] +
-                kpoint_crystal_coordinates.z * reciprocal_lattice_vectors[2][dimension];
-        }
+        const Vector3D kpoint_cartesian =
+            crystal_structure_.cartesian_kpoint(kpoint_crystal_coordinates);
         const Real two_pi_over_lattice_parameter =
             crystal_structure_.two_pi_over_lattice_parameter();
         const Real inverse_sqrt_cell_volume = 1.0 / std::sqrt(crystal_structure_.cell_volume());

@@ -218,7 +218,7 @@ TEST(InterpolationResultsDocument, TheDensityOfStatesIsTheEsseRecord) {
     EXPECT_EQ(json.at("name"), "density_of_states");
     EXPECT_EQ(json.at("xAxis"), nlohmann::json({{"label", "energy"}, {"units", "Ry"}}));
     EXPECT_EQ(json.at("yAxis"),
-              nlohmann::json({{"label", "density of states"}, {"units", "states/unitcell"}}));
+              nlohmann::json({{"label", "density of states"}, {"units", "states/Ry/unitcell"}}));
     EXPECT_EQ(json.at("xDataArray"), nlohmann::json({-1.0, 0.0, 1.0}));
     EXPECT_EQ(json.at("yDataSeries"), nlohmann::json({{0.1, 2.0, 0.3}}));
     EXPECT_EQ(json.at("legend"), nlohmann::json::array());

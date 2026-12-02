@@ -50,6 +50,7 @@ class DiagonalApplicator : public PlanewaveHamiltonianApplicator {
             }
         }
     }
+    void set_kinetic_potential(const std::vector<Real>& /*kinetic_potential*/) override {}
     void invalidate_smooth_potential_cache() override {}
 
   private:

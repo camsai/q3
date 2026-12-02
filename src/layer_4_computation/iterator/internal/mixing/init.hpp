@@ -10,10 +10,12 @@
 
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
+#include "layer_4_computation/iterator/internal/mixing/auxiliary_mixing_vector.hpp"
 #include "layer_4_computation/iterator/internal/mixing/preconditioner/init.hpp"
 
 namespace q3 {
@@ -73,9 +75,25 @@ class Mixer {
      * Each mixer performs whatever internal transforms it needs (e.g. FFT to
      * reciprocal space) so callers never branch on the mixer's space.
      */
+    void mix(const std::vector<std::vector<Real>>& input_density,
+             std::vector<std::vector<Real>>& output_density,
+             int number_of_spin_components) {
+        AuxiliaryMixingVector no_auxiliary;
+        mix(input_density, output_density, number_of_spin_components, no_auxiliary);
+    }
+
+    /**
+     * Mix the density and an auxiliary vector in one step.
+     *
+     * An empty auxiliary vector leaves the density's mixing exactly what the
+     * density-only form gives. A mixer whose history was built with a vector of
+     * another length starts its history afresh, since the old entries cannot
+     * be extrapolated together with the new.
+     */
     virtual void mix(const std::vector<std::vector<Real>>& input_density,
                      std::vector<std::vector<Real>>& output_density,
-                     int number_of_spin_components) = 0;
+                     int number_of_spin_components,
+                     AuxiliaryMixingVector& auxiliary) = 0;
 
     [[nodiscard]] Real mixing_parameter() const {
         return mixing_parameter_;
@@ -85,7 +103,8 @@ class Mixer {
     }
 
     /**
-     * Return the density residual norm (dr2) computed during the last mix() call.
+     * Return the density residual norm (dr2) computed during the last mix() call,
+     * plus the weighted ‖output − input‖² of any auxiliary vector mixed with it.
      *
      * Computing dr2 inside mix() avoids the FFT round-trip noise that occurs when
      * the SCF loop independently FFTs real-space densities back to G-space.
@@ -96,6 +115,37 @@ class Mixer {
     }
 
   protected:
+    /**
+     * The plain linear step, ρ_aux ← ρ_aux^in + α (ρ_aux^out − ρ_aux^in), for a
+     * mixer with no extrapolation coefficients of its own to apply.
+     */
+    void mix_auxiliary_linearly(AuxiliaryMixingVector& auxiliary) const {
+        require_matching_auxiliary_sides(auxiliary);
+        for (size_t index = 0; index < auxiliary.output.size(); ++index)
+            auxiliary.output[index] =
+                auxiliary.input[index] +
+                mixing_parameter_ * (auxiliary.output[index] - auxiliary.input[index]);
+    }
+
+    /// w ‖output − input‖²: the auxiliary vector's share of the residual norm, before mixing.
+    static Real weighted_auxiliary_residual_norm(const AuxiliaryMixingVector& auxiliary) {
+        require_matching_auxiliary_sides(auxiliary);
+        Real norm = 0.0;
+        for (size_t index = 0; index < auxiliary.output.size(); ++index) {
+            Real residual = auxiliary.output[index] - auxiliary.input[index];
+            norm += residual * residual;
+        }
+        return auxiliary.metric_weight * norm;
+    }
+
+    static void require_matching_auxiliary_sides(const AuxiliaryMixingVector& auxiliary) {
+        if (auxiliary.input.size() != auxiliary.output.size())
+            throw std::invalid_argument(
+                "Mixer: the auxiliary vector's input and output have different lengths (" +
+                std::to_string(auxiliary.input.size()) + " and " +
+                std::to_string(auxiliary.output.size()) + ")");
+    }
+
     Real mixing_parameter_;
     int history_depth_;
     Real last_residual_norm_{-1.0};

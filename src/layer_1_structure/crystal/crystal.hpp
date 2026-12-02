@@ -206,6 +206,22 @@ class Crystal {
         return reciprocal_lattice_vectors_;
     }
 
+    /**
+     * The Cartesian coordinates of the k-point at `fractional` (crystal) coordinates,
+     * in the units of reciprocal_lattice_vectors(): Σ_i k_i b_i. Every plane-wave set
+     * and projector of a k-point starts from these bits, so the sum is always taken
+     * in this order.
+     */
+    [[nodiscard]] Vector3D cartesian_kpoint(const Vector3D& fractional) const {
+        Vector3D cartesian;
+        for (int dimension = 0; dimension < 3; ++dimension) {
+            cartesian[dimension] = fractional.x * reciprocal_lattice_vectors_[0][dimension] +
+                                   fractional.y * reciprocal_lattice_vectors_[1][dimension] +
+                                   fractional.z * reciprocal_lattice_vectors_[2][dimension];
+        }
+        return cartesian;
+    }
+
     [[nodiscard]] int number_of_atoms() const {
         return static_cast<int>(atoms_.size());
     }
@@ -323,6 +339,22 @@ class Crystal {
      */
     [[nodiscard]] Matrix3x3 lattice_vectors_bohr() const {
         return lattice_vectors_ * lattice_parameter_;
+    }
+
+    /**
+     * Cartesian positions of all atoms in bohr, in atom order: each atom's
+     * crystal coordinates times lattice_vectors_bohr(), with positions kept
+     * where they were given (not wrapped into the cell).
+     */
+    [[nodiscard]] std::vector<Vector3D> atomic_positions_bohr() const {
+        const Matrix3x3 lattice = lattice_vectors_bohr();
+        std::vector<Vector3D> positions;
+        positions.reserve(atoms_.size());
+        for (const Atom& atom : atoms_) {
+            positions.push_back(lattice[0] * atom.position.x + lattice[1] * atom.position.y +
+                                lattice[2] * atom.position.z);
+        }
+        return positions;
     }
 
     /**

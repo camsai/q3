@@ -267,7 +267,7 @@ def run_q3(
     _completed("q3", command, capture_output=capture_output)
 
     # Locate results.json — we need to parse the input YAML to find outdir.
-    results_json_path = _find_results_json(input_path)
+    results_json_path = find_results_json(input_path)
 
     results = Results.read(results_json_path)
 
@@ -278,7 +278,7 @@ def run_q3(
     return results
 
 
-def _find_results_json(input_path: Path) -> Path:
+def find_results_json(input_path: Path) -> Path:
     """Find the ``results.json`` path written by a q3 run for *input_path*.
 
     Reads the ``outdir`` and ``prefix`` from the YAML to construct the path.

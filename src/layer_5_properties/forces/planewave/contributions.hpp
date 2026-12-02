@@ -12,6 +12,7 @@
  * them as needed.
  */
 
+#include <optional>
 #include <vector>
 
 #include "layer_0_core/types/vector_3d.hpp"
@@ -27,6 +28,11 @@ struct AtomicForcesContributions {
     std::vector<Vector3D> augmentation;    // ultrasoft augmentation (USPP)
     std::vector<Vector3D> dispersion;      // DFT-D3(BJ) semi-empirical dispersion
     std::vector<Vector3D> hubbard;         // DFT+U (Dudarev) Hellmann-Feynman
+    /**
+     * −∂E_xc/∂R_a at a fixed density, from a functional organised around atoms;
+     * absent for a functional of the density alone, which has no such term.
+     */
+    std::optional<std::vector<Vector3D>> exchange_correlation;
 };
 
 } // namespace q3

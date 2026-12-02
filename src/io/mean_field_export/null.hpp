@@ -20,6 +20,11 @@ class NullMeanFieldExporter : public MeanFieldExporter {
     void export_to_directory(const MeanFieldRecord& /*record*/,
                              const std::string& /*directory*/) const override {}
 
+    /// Accepted: nothing is exported, so nothing can misstate the operator.
+    void refuse_exchange_correlation_beyond_local_potential(
+        const std::string& /*functional_name*/,
+        const std::string& /*operator_beyond_local_potential*/) const override {}
+
     [[nodiscard]] std::string name() const override {
         return "none";
     }

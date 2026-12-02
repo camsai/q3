@@ -248,12 +248,21 @@ points include and call, before anything else. With no add-on present both are e
 
 An add-on reaches core only through registries, one per plug-in point:
 
-| Plug-in point              | Core's built-ins                               | What an add-on registers                                                         |
-| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
-| Input formats              | YAML (the fallback), QE namelist (`.in`/`.qe`) | Further formats, each with the companion outputs it writes after a run it parsed |
-| Pseudopotential formats    | UPF                                            | Further dataset formats, consulted after UPF                                     |
-| PAW one-center conventions | `absolute`                                     | Further conventions, each under its own key                                      |
-| Volumetric formats         | cube, `.xsf`                                   | Further formats                                                                  |
+| Plug-in point                    | Core's built-ins                               | What an add-on registers                                                         |
+| -------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| Input formats                    | YAML (the fallback), QE namelist (`.in`/`.qe`) | Further formats, each with the companion outputs it writes after a run it parsed |
+| Pseudopotential formats          | UPF                                            | Further dataset formats, consulted after UPF                                     |
+| PAW one-center conventions       | `absolute`                                     | Further conventions, each under its own key                                      |
+| Volumetric formats               | cube, `.xsf`                                   | Further formats                                                                  |
+| Exchange-correlation functionals | none (LibXC's are the factory's own names)     | A functional under its own `model.functional` name, consulted before LibXC's     |
+| Model runtimes                   | `torchscript`, `onnx` (each opt-in at build)   | A loader for one model file format, shared by every functional that names it     |
+
+The last two are how a machine-learned functional arrives. The add-on registers a name
+whose builder assembles a `MachineLearnedExchangeCorrelationFunctional` from a feature
+builder (which fields the model reads) and a model loaded by a runtime (the only code
+that names a machine-learning library), so supporting another model is a feature
+builder and a model file, not a change to the SCF
+([ontology.md](ontology.md) § XC Functional).
 
 `q3 --version` and the results file's `provenance.generator.addons` record which add-ons
 a binary carries ([io_reference.md](io_reference.md) §2.1 and §4.1). No core directory

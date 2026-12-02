@@ -132,7 +132,7 @@ class InterpolationResultsDocument {
         block.x_axis.label = generated::DensityOfStatesXAxisLabelEnum::ENERGY;
         block.x_axis.units = generated::DensityOfStatesXAxisUnitsEnum::RY;
         block.y_axis.label = generated::DensityOfStatesYAxisLabelEnum::DENSITY_OF_STATES;
-        block.y_axis.units = generated::DensityOfStatesYAxisUnitsEnum::STATES_UNITCELL;
+        block.y_axis.units = generated::DensityOfStatesYAxisUnitsEnum::STATES_RY_UNITCELL;
         block.x_data_array = std::vector<nlohmann::json>(density.energies_rydberg.begin(),
                                                          density.energies_rydberg.end());
         block.y_data_series = {density.density_of_states};

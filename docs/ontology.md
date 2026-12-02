@@ -262,19 +262,43 @@ Directory: `src/layer_4_computation/`
 
 Pluggable algorithms (Strategy pattern). Each is an abstract base class with concrete implementations.
 
-### XC Functional: ρ → V_xc, ε_xc
+### XC Functional: ρ → E_xc, V_xc
 
-Maps charge density to exchange-correlation potential and energy density.
+The exchange-correlation energy as a functional of fields on the cell. One method
+defines a functional, `evaluate(ExchangeCorrelationEvaluation&)`: it _pulls_ the
+fields it depends on (density, density gradient, the grid) and _pushes_ the
+derivatives of its energy back. How it computes is the subclass's business.
 
 ```
-XCFunctional (abstract)
-└── XC_LibXC               — PIMPL wrapper over LibXC, 600+ functionals (LDA/GGA)
+XCFunctional (abstract)                              — evaluate(), pointwise(), name()
+├── SemilocalExchangeCorrelationFunctional           — point by point; also a PointwiseExchangeCorrelation
+│   └── XC_LibXC                                     — wrapper over LibXC, 600+ functionals (LDA/GGA)
+├── MachineLearnedExchangeCorrelationFunctional      — features → model → derivatives
+│   ├── ExchangeCorrelationFeatureBuilder            — which fields the model reads, and the chain rule back
+│   │   └── UniformGridExchangeCorrelationFeatureBuilder
+│   └── MachineLearnedEnergyModel                    — loaded by a MachineLearnedModelRuntime from a MachineLearnedModelAsset
+│       ├── TorchScriptEnergyModel                   — libtorch; differentiates at run time
+│       └── GradientExportedEnergyModel              — gradients are outputs of a MachineLearnedTensorProgram
+│           └── OnnxTensorProgram                    — ONNX Runtime
+└── SummedExchangeCorrelationFunctional              — a base functional plus corrections
 ```
 
-All functionals go through LibXC; named functionals (PZ, PBE, PBEsol, BLYP, revPBE)
-map to LibXC IDs in `XCFunctionalFactory`. GGA functionals report
-`requires_density_gradient()` and implement `compute_gradient_corrected(ρ, |∇ρ|²)`.
-Meta-GGA is planned (see [TODOs.md](../TODOs.md) §1.2).
+`PointwiseExchangeCorrelation` is the LibXC-shaped contract (ρ, |∇ρ|² at a point →
+ε, v at that point). A semilocal functional's `evaluate()` hands itself to the
+evaluation, which walks its own grid; consumers that work on their own points (PAW
+one-center terms, the gradient-correction stress) ask a functional for
+`pointwise()`, which a functional coupling distant points refuses by name.
+
+Named functionals (PZ, PBE, PBEsol, BLYP, revPBE, RPBE) map to LibXC IDs in
+`XCFunctionalFactory`; a build-time add-on registers further ones in
+`exchange_correlation_functional_registry()`, which the factory consults first.
+A meta-GGA is semilocal too -- its energy density at a point depends on ρ, ∇ρ
+and the kinetic energy density τ at that point -- but it cannot be point by point
+in that sense, because the pointwise contract has no τ input. It is a
+`MetaGGAExchangeCorrelationFunctional` (`semilocal/meta_gga/`), an `XCFunctional`
+that pulls ρ, ∇ρ and τ from the evaluation and pushes the three derivatives back;
+LibXC's meta-GGAs (r2SCAN, SCAN, TPSS by name) are its LibXC variant,
+`LibXCMetaGGAExchangeCorrelationFunctional`.
 
 ### Diagonalizer: V_eff → ψ, ε
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
@@ -48,7 +49,13 @@ struct PlanewaveKohnShamSCFState : public SCFState {
      */
     std::vector<std::vector<Complex>> total_potential_g_by_spin;
     std::vector<Complex> exchange_correlation_potential_g; // XC potential in G-space
-    std::vector<std::vector<Real>> real_space_potential;   // [ispin][ir] effective potential
+    /**
+     * ∂E_xc/∂R_a at the converged density, Rydberg per bohr, one entry per atom,
+     * for a functional organised around atoms; absent for one of the density
+     * alone. The forces take minus it as a contribution of its own.
+     */
+    std::optional<std::vector<Vector3D>> exchange_correlation_position_derivative;
+    std::vector<std::vector<Real>> real_space_potential; // [ispin][ir] effective potential
 
     const PlanewaveBasis* planewave_basis{nullptr};
     const XCFunctional* exchange_correlation{nullptr};

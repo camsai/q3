@@ -136,15 +136,8 @@ inline void build_atomic_orbitals_g_space(
     int number_of_q_points,
     std::vector<std::vector<Complex>>& orbitals) {
     Real two_pi_over_lattice_parameter = crystal_structure.two_pi_over_lattice_parameter();
-    Vector3D kpoint_crystal = kpoint_grid[kpoint_index].coordinates;
-
-    const Matrix3x3& reciprocal_lattice = crystal_structure.reciprocal_lattice_vectors();
-    Vector3D kpoint_cartesian;
-    for (int dimension = 0; dimension < 3; dimension++) {
-        kpoint_cartesian[dimension] = kpoint_crystal.x * reciprocal_lattice[0][dimension] +
-                                      kpoint_crystal.y * reciprocal_lattice[1][dimension] +
-                                      kpoint_crystal.z * reciprocal_lattice[2][dimension];
-    }
+    const Vector3D kpoint_cartesian =
+        kpoint_grid.cartesian_coordinates(kpoint_index, crystal_structure);
 
     int maximum_angular_momentum = 0;
     for (int species_index = 0; species_index < pseudopotential_set.size(); species_index++) {

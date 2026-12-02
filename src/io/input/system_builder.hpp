@@ -89,9 +89,11 @@ inline Crystal build_crystal_from_input(const InputData& input,
 /**
  * Build the GLOBAL k-point grid for a calculation:
  *
- *   1. explicit kpoints_list when given (NSCF paths), else Monkhorst-Pack
- *      generation from the input grid dimensions and shifts;
- *   2. IBZ reduction (spglib or internal) unless symmetry is disabled;
+ *   1. explicit kpoints_list when given (band paths, full grids a workflow
+ *      enumerated), else Monkhorst-Pack generation from the input grid
+ *      dimensions and shifts -- for an SCF and an NSCF alike;
+ *   2. IBZ reduction (spglib or internal) of a generated grid unless symmetry
+ *      is disabled; an explicit list is never reduced;
  *   3. LSDA weight scaling — generated weights embed the spin degeneracy of 2,
  *      and with two explicit spin channels each k-point state carries half of
  *      that weight.

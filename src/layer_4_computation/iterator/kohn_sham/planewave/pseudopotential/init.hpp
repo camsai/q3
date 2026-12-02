@@ -48,6 +48,7 @@
 #include "layer_3_representation/quantum_system/kohn_sham/planewave/norm_conserving/factory.hpp"
 #include "layer_3_representation/wavefunction/planewave/norm_conserving/initializer.hpp"
 #include "layer_3_representation/wavefunction/planewave/starting_subspace_solver_serial.hpp"
+#include "layer_4_computation/charge_density/planewave/brillouin_zone_sum_symmetrizer.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/hamiltonian_applicator/planewave_potential_utils.hpp"
 #include "layer_4_computation/diagonalizer/planewave/internal/overlap/pseudopotential/factory.hpp"
 #include "layer_4_computation/effective_potential/internal/dispersion/factory.hpp"
@@ -57,6 +58,12 @@
 #include "layer_4_computation/effective_potential/internal/hubbard/symmetrization.hpp"
 #include "layer_4_computation/effective_potential/planewave/pseudopotential/init.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/init.hpp"
+#include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/init.hpp"
+#include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/own.hpp"
+#include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/replacing.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/computed.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/factory.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
 #include "layer_4_computation/state/internal/energies/kohn_sham/planewave/norm_conserving/init.hpp"
 #include "layer_4_computation/state/kohn_sham/planewave/norm_conserving/init.hpp"
 
@@ -103,6 +110,7 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         data.total_potential_g = total_potential_g_;
         data.total_potential_g_by_spin = total_potential_g_by_spin_;
         data.exchange_correlation_potential_g = exchange_correlation_potential_g();
+        data.exchange_correlation_position_derivative = exchange_correlation_position_derivative_;
         data.real_space_potential = real_space_potential_;
         data.planewave_basis = &planewave_basis_;
         data.exchange_correlation = &exchange_correlation();
@@ -211,6 +219,10 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         effective_potential_snapshot.charge_density_real = charge_density_real_;
         effective_potential_snapshot.effective_potential_real = real_space_potential_;
         effective_potential_snapshot.one_center_occupations = one_center_occupations();
+        // τ and v_τ of the last evaluation; both empty unless the functional reads τ.
+        kinetic_energy_density().last_evaluation(
+            effective_potential_snapshot.kinetic_energy_density_real,
+            effective_potential_snapshot.kinetic_potential_real);
 
         Q3PlanewaveKohnShamQuantumSystemCheckpoint effective_potential_checkpoint;
         effective_potential_checkpoint.save(save_directory + "/effective-potential.q3cp",
@@ -302,6 +314,23 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         [[maybe_unused]] const std::vector<Matrix<Real>>& occupations_by_spin) {}
 
     /**
+     * Hand over the τ source a functional that reads τ is to use instead of the
+     * one this run builds from its own orbitals: for a non-self-consistent
+     * pass, the saved τ and v_τ of the SCF's checkpoint
+     * (create_checkpoint_planewave_kinetic_energy_density_source()), so
+     * every solve applies the −½∇·(v_τ∇ψ) term the SCF converged with and a
+     * functional evaluated on the saved state reads the saved τ. Call after
+     * construction and before run(), like load_effective_potential(); the
+     * source serves the run that starts next. A functional that does not read
+     * τ gets the null source, and this one is dropped.
+     */
+    void
+    set_kinetic_energy_density_source(std::unique_ptr<PlanewaveKineticEnergyDensitySource> source) {
+        kinetic_energy_density_source_offer_ =
+            std::make_unique<ReplacingPlanewaveKineticEnergyDensitySourceOffer>(std::move(source));
+    }
+
+    /**
      * Set the diagonalizer tolerance directly, bypassing the adaptive SCF scheme.
      *
      * Intended for use by the NSCF flavor, which runs only a single diagonalization
@@ -350,8 +379,24 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         PlanewaveEffectivePotentialCalculator valence_calculator(
             planewave_basis_, crystal_structure(), *exchange_correlation_, execution_policy());
         return valence_calculator
-            .compute(charge_density_real, number_of_spin_components(), local_ionic_potential_g())
+            .compute(charge_density_real,
+                     number_of_spin_components(),
+                     local_ionic_potential_g(),
+                     *kinetic_energy_density().detached())
             .exchange_correlation_potential_g;
+    }
+
+    /**
+     * The part of this run's exchange-correlation operator that the local
+     * V_xc(G) above does not hold, named for a refusal; none when V_xc is the
+     * whole operator. The run's kinetic-energy-density source answers: one that
+     * hands the solver v_τ stands for −½∇·(v_τ∇ψ), which is in the eigenvalues
+     * and not in V_xc. A mean-field export asks before it writes V_xc beside
+     * those eigenvalues. Valid once the run has chosen its source.
+     */
+    [[nodiscard]] std::optional<std::string>
+    exchange_correlation_operator_beyond_local_potential() const {
+        return kinetic_energy_density().operator_beyond_local_potential();
     }
 
     /**
@@ -393,6 +438,17 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     /// Persistent effective potential calculator (caches real-space core charge density).
     std::unique_ptr<NormConservingPlanewaveEffectivePotentialCalculator>
         effective_potential_calculator_;
+    /// The τ source of this run; chosen in initialize_single_particle_states().
+    std::unique_ptr<PlanewaveKineticEnergyDensitySource> kinetic_energy_density_;
+    /**
+     * What the next run was handed for a functional that reads τ, in place of
+     * its own source (create_kinetic_energy_density()): nothing, unless
+     * set_kinetic_energy_density_source() was called.
+     */
+    std::unique_ptr<PlanewaveKineticEnergyDensitySourceOffer> kinetic_energy_density_source_offer_ =
+        std::make_unique<OwnPlanewaveKineticEnergyDensitySourceOffer>();
+    /// ∂E_xc/∂R_a of the last evaluation; absent for a functional of the density alone.
+    std::optional<std::vector<Vector3D>> exchange_correlation_position_derivative_;
     /// Set by offer_starting_wavefunctions(): where a previous geometry left its wfc<k>.dat.
     std::string starting_wavefunction_directory_;
 
@@ -818,6 +874,16 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
          */
         renew_projector_set_store();
         setup_hubbard();
+        /**
+         * The functional exists now: choose its τ source -- the one this run builds, or the one
+         * it was handed -- which refuses at its first use, before any solve, if it cannot serve
+         * the functional. An offer serves one run; the next one builds its own again.
+         */
+        kinetic_energy_density_ = create_planewave_kinetic_energy_density_source(
+            exchange_correlation(),
+            kinetic_energy_density_source_offer_->offered_source(create_kinetic_energy_density()));
+        kinetic_energy_density_source_offer_ =
+            std::make_unique<OwnPlanewaveKineticEnergyDensitySourceOffer>();
         if (quantum_system_.preloaded_quantum_system_ != nullptr) {
             preload_single_particle_states();
 
@@ -1059,12 +1125,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
              ++kpoint_index_state) {
             int spin_index = kpoint_index_state / number_of_kpoints;
             int kpoint_index = kpoint_index_state % number_of_kpoints;
-            // Invalidate cache when the spin channel (and thus potential) changes
             if (kpoint_index == 0) {
-                diagonalizer_->invalidate_smooth_potential_cache();
-                if (!hubbard_manifolds_.empty()) {
-                    diagonalizer_->set_hubbard_d_matrix(&hubbard_d_matrix_per_spin_[spin_index]);
-                }
+                prepare_diagonalizer_for_spin_channel(spin_index);
             }
             diagonalizer_->solve(kpoint_index_state,
                                  kpoint_index,
@@ -1108,6 +1170,15 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     void construct_density_from_states() override {
         PlanewaveKohnShamSCFIterator::construct_density_from_states();
         accumulate_hubbard_occupation_and_potential();
+    }
+
+    /**
+     * The density is the orbitals' own now, complete, symmetrized and not yet
+     * mixed: tell the kinetic energy density that the orbitals changed, and which
+     * density they give.
+     */
+    void orbitals_changed() override {
+        kinetic_energy_density().orbitals_changed(charge_density_real_);
     }
 
     /**
@@ -1350,16 +1421,25 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
          * Must run after both reductions: the matrix has to be complete before
          * it is averaged.
          *
-         * Unconditional, with no "was symmetry used?" flag to thread through:
-         * a full-zone sum already produces an invariant matrix, and averaging
-         * an invariant over the group returns it unchanged. Gamma-only is the
-         * one exclusion for the spatial half — its half-sphere basis breaks the
-         * point group by construction, the same reason the density symmetrizer
-         * stands down there. Θ needs no such exclusion: a Γ-only `n` is real
+         * The spatial half runs exactly when the density symmetrizer does:
+         * `n` and the grid density come from the same occupied bands, and
+         * averaging one over the group without the other gives a Hamiltonian
+         * that is a functional of neither. The symmetrizer is asked rather
+         * than its conditions re-derived, so the two cannot drift apart: it
+         * stands down under `control.disable_symmetry` and for a cell whose
+         * only operation is the identity, and is active for a Γ-only run,
+         * whose half-sphere basis keeps the point group. That run needs the
+         * average most: with fixed occupations and a partly filled degenerate
+         * level, the bands that happen to be filled give an anisotropic `n`.
+         * Skipped there, silicon's 3p triplet at Γ (two electrons removed,
+         * U = 3 eV) split and the total energy was wrong by 0.026 Ry. Where
+         * the average is a no-op (a full-zone sum is already invariant) it
+         * returns the matrix unchanged. Θ has no condition: it is a symmetry
+         * of every run without a magnetic field, and a Γ-only `n` is real
          * already.
          */
         symmetrize_hubbard_occupation_matrices_under_time_reversal(occupation_matrices);
-        if (!planewave_basis_.is_gamma_only()) {
+        if (density_symmetrizer_.is_initialized()) {
             std::vector<HubbardManifoldLayout> layouts;
             layouts.reserve(number_of_manifolds);
             for (const auto& manifold : hubbard_manifolds_)
@@ -1565,7 +1645,7 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
      */
     Real compute_double_counting_correction() const override {
         return PlanewaveKohnShamSCFIterator::compute_double_counting_correction() -
-               hubbard_potential_energy();
+               hubbard_potential_energy() - kinetic_energy_density_potential_energy();
     }
 
     /**
@@ -1715,6 +1795,21 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     }
 
     /**
+     * Give the diagonalizer what belongs to one spin channel before that
+     * channel's k-points are solved: a fresh local-potential cache, the channel's
+     * Hubbard D matrix, and its v_τ for a functional that depends on τ. The
+     * diagonalizer keeps what it was last given, so every loop over spin
+     * channels that solves calls this first.
+     */
+    void prepare_diagonalizer_for_spin_channel(int spin_index) {
+        diagonalizer_->invalidate_smooth_potential_cache();
+        if (!hubbard_manifolds_.empty()) {
+            diagonalizer_->set_hubbard_d_matrix(&hubbard_d_matrix_per_spin_[spin_index]);
+        }
+        kinetic_energy_density().hand_kinetic_potential_to(*diagonalizer_, spin_index);
+    }
+
+    /**
      * Re-solve edge k-points that lacked proper propagation seeds.
      *
      * After the forward pass, two types of k-points may have suboptimal
@@ -1764,6 +1859,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         const int backward_sweep_depth = 5;
 
         for (int spin_index = 0; spin_index < number_of_spin_components(); ++spin_index) {
+            // The forward pass left the diagonalizer set up for the last channel it solved.
+            prepare_diagonalizer_for_spin_channel(spin_index);
             for (int edge_kpoint_index : edge_kpoint_indices) {
                 /**
                  * Find the seed: the first k-point beyond the sweep region that
@@ -1858,13 +1955,18 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
          */
         if (!dispersion_energy_computed_) {
             energies_.van_der_waals_energy =
-                create_dispersion_calculator(config().dispersion_correction, crystal_structure())
+                create_dispersion_calculator(
+                    config().dispersion_correction, exchange_correlation(), crystal_structure())
                     ->compute_energy();
             dispersion_energy_computed_ = true;
         }
 
-        EffectivePotentialResult effective_potential = effective_potential_calculator().compute(
-            charge_density_real_, number_of_spin_components(), local_ionic_potential_g());
+        kinetic_energy_density().begin_evaluation();
+        EffectivePotentialResult effective_potential =
+            effective_potential_calculator().compute(charge_density_real_,
+                                                     number_of_spin_components(),
+                                                     local_ionic_potential_g(),
+                                                     kinetic_energy_density());
 
         charge_density_g_ = std::move(effective_potential.charge_density_g);
         real_space_potential_ = std::move(effective_potential.real_space_potential);
@@ -1872,6 +1974,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         total_potential_g_by_spin_ = std::move(effective_potential.total_potential_g_by_spin);
         exchange_correlation_potential_g_ =
             std::move(effective_potential.exchange_correlation_potential_g);
+        exchange_correlation_position_derivative_ =
+            std::move(effective_potential.exchange_correlation_position_derivative);
         energies_.hartree_energy = effective_potential.hartree_energy;
         energies_.exchange_correlation_energy = effective_potential.exchange_correlation_energy;
         energies_.exchange_correlation_potential_energy =
@@ -1900,6 +2004,54 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
                         .core_charge_density_reciprocal());
         }
         return *effective_potential_calculator_;
+    }
+
+    /// The τ this SCF offers its functional; chosen when the run starts.
+    [[nodiscard]] PlanewaveKineticEnergyDensitySource& kinetic_energy_density() const {
+        if (kinetic_energy_density_ == nullptr) {
+            throw std::logic_error(
+                "The kinetic energy density was asked for before the run chose its source "
+                "(initialize_single_particle_states()).");
+        }
+        return *kinetic_energy_density_;
+    }
+
+    /**
+     * The τ source this run offers a functional that reads τ, for this kind of
+     * pseudopotential: built from the orbitals here. An iterator whose
+     * pseudopotentials add a part to τ that is not implemented overrides it to
+     * offer a refusal. Built for every run, and dropped unless the functional
+     * reads τ, so building it computes nothing.
+     */
+    virtual std::unique_ptr<PlanewaveKineticEnergyDensitySource> create_kinetic_energy_density() {
+        return std::make_unique<ComputedPlanewaveKineticEnergyDensitySource>(
+            planewave_basis_,
+            crystal_structure(),
+            kpoint_grid(),
+            quantum_system(),
+            charge_density_real_,
+            brillouin_zone_sum_symmetrizer());
+    }
+
+    /**
+     * What completes a field accumulated over this rank's k-points, as the density is: the sum
+     * over the pools and the average over the space group. Valid once the execution policy and
+     * the symmetrizer exist, that is from initialize_representation() on.
+     */
+    [[nodiscard]] PlanewaveBrillouinZoneSumSymmetrizer brillouin_zone_sum_symmetrizer() const {
+        return PlanewaveBrillouinZoneSumSymmetrizer(execution_policy(),
+                                                    density_symmetrizer_,
+                                                    planewave_basis_,
+                                                    number_of_spin_components());
+    }
+
+    /**
+     * ∫ v_τ τ: the kinetic-energy-density term's share of the band energy, which
+     * the double-counting correction removes. Zero before any evaluation and for
+     * a functional without the dependence.
+     */
+    [[nodiscard]] Real kinetic_energy_density_potential_energy() const {
+        return kinetic_energy_density().potential_energy();
     }
 
     // ─── Pseudopotential setup helpers ───────────────────────────────

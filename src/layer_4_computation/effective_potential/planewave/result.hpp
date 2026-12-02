@@ -7,6 +7,7 @@
  * and the associated energy contributions, all in Rydberg atomic units.
  */
 
+#include <optional>
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
@@ -35,6 +36,13 @@ struct EffectivePotentialResult {
     Real hartree_energy = 0.0;
     Real exchange_correlation_energy = 0.0;
     Real exchange_correlation_potential_energy = 0.0;
+    /**
+     * ∂E_xc/∂R_a at a fixed density, Rydberg per bohr, one entry per atom: what a
+     * functional organised around atoms pushed
+     * (ExchangeCorrelationEvaluation::add_position_derivative). Absent for a
+     * functional of the density alone.
+     */
+    std::optional<std::vector<Vector3D>> exchange_correlation_position_derivative;
 };
 
 } // namespace q3

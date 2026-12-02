@@ -53,6 +53,18 @@
  * and skipping one-member shells -- as this class did until 2026-10-09 -- let
  * them through: the density lost the screw axis, and the levels it makes
  * degenerate at K, A, L and H came out split by meV (camsai/q3#24).
+ *
+ * The half-sphere representation of a single Γ point stores one G of each
+ * ±G pair. A rotation can carry a stored G to one whose partner is the stored
+ * one, and the density there is known all the same: it is real, so
+ * ρ(−G) = ρ(G)*. A shell member is therefore reached either directly or
+ * through its partner, and the average reads, and writes back, the complex
+ * conjugate in the second case. The phase of a non-symmorphic operation
+ * belongs to the vector itself, so it is taken from the negated Miller
+ * indices. Until 2026-11-21 a half-sphere run skipped the symmetrization
+ * altogether, and a single Γ point that filled part of a degenerate level --
+ * from the first step of a meta-GGA, whose starting τ is an estimate -- had
+ * nothing to restore the symmetry and diverged.
  */
 
 #include <algorithm>
@@ -78,11 +90,6 @@ class PlanewaveChargeDensitySymmetrizer {
   public:
     /// Precompute the symmetry operations and G-vector shells for the given cell/basis.
     void build_shells(const Crystal& crystal_structure, const PlanewaveBasis& planewave_basis) {
-        if (planewave_basis.is_gamma_only()) {
-            symmetry_initialized_ = false;
-            return;
-        }
-
         symmetry_operations_ = SymmetryAnalyzer::get_symmetry_operations(crystal_structure);
         log::info("     Density symmetrization: {} symmetry operations",
                   symmetry_operations_.size());
@@ -135,8 +142,12 @@ class PlanewaveChargeDensitySymmetrizer {
                  operation_index++) {
                 std::array<int, 3> rotated =
                     rotate_miller_indices(averaging_operations_[operation_index], miller_indices);
-                int64_t key = miller_to_key(rotated[0], rotated[1], rotated[2]);
-                auto it = miller_index_map.find(key);
+                auto it = miller_index_map.find(miller_to_key(rotated[0], rotated[1], rotated[2]));
+                // On the half sphere the rotated vector may be stored as its partner -G.
+                if (it == miller_index_map.end()) {
+                    it =
+                        miller_index_map.find(miller_to_key(-rotated[0], -rotated[1], -rotated[2]));
+                }
                 if (it == miller_index_map.end()) {
                     continue;
                 }
@@ -197,7 +208,7 @@ class PlanewaveChargeDensitySymmetrizer {
         const std::vector<bool> is_non_symmorphic = averaging_operation_is_non_symmorphic();
 
         for (const auto& shell : symmetry_shells_) {
-            if (static_cast<int>(shell.g_vector_indices.size()) <= 1) {
+            if (static_cast<int>(shell.g_vector_indices.size()) <= 1 && !shell.reaches_a_partner) {
                 continue;
             }
             symmetrize_shell(planewave_basis,
@@ -232,7 +243,7 @@ class PlanewaveChargeDensitySymmetrizer {
         const std::vector<bool> is_non_symmorphic = averaging_operation_is_non_symmorphic();
 
         for (const auto& shell : symmetry_shells_) {
-            if (static_cast<int>(shell.g_vector_indices.size()) <= 1) {
+            if (static_cast<int>(shell.g_vector_indices.size()) <= 1 && !shell.reaches_a_partner) {
                 continue;
             }
             symmetrize_shell(planewave_basis,
@@ -289,6 +300,22 @@ class PlanewaveChargeDensitySymmetrizer {
          * have changed.
          */
         std::vector<std::vector<int>> rotated_member_indices;
+
+        /**
+         * Whether the operation carries the member to the *partner* -G of the
+         * member rotated_member_indices names, rather than to that member: only
+         * on the half sphere, where one of each ±G pair is stored. The density
+         * there is the complex conjugate of the stored one. Same shape as
+         * rotated_member_indices.
+         */
+        std::vector<std::vector<std::uint8_t>> rotated_member_is_partner;
+
+        /**
+         * Whether any operation reaches a partner. A one-member shell needs no
+         * average unless one does: G alone is its own orbit, but G with its
+         * partner is an orbit of two vectors stored once.
+         */
+        bool reaches_a_partner{false};
 
         /**
          * Whether the average over the pure translations is zero here. It is a property of
@@ -466,24 +493,41 @@ class PlanewaveChargeDensitySymmetrizer {
          * sphere never does but a row-per-member map would cost shell_size times the memory.
          */
         shell.rotated_member_indices.assign(shell_size, {});
+        shell.rotated_member_is_partner.assign(shell_size, {});
         std::vector<bool> reached(shell_size, false);
         for (int member_index = 0; member_index < shell_size; member_index++) {
             if (reached[member_index]) {
                 continue;
             }
             auto& row = shell.rotated_member_indices[member_index];
+            auto& partner_row = shell.rotated_member_is_partner[member_index];
             row.assign(number_of_averaging_operations, -1);
+            partner_row.assign(number_of_averaging_operations, 0);
             for (int operation_index = 0; operation_index < number_of_averaging_operations;
                  operation_index++) {
                 const std::array<int, 3> rotated = rotate_miller_indices(
                     averaging_operations_[operation_index], shell_miller_indices[member_index]);
+                const std::array<int, 3> partner = {-rotated[0], -rotated[1], -rotated[2]};
+                // The vector itself first: on a whole sphere it is always there.
                 for (int candidate_index = 0; candidate_index < shell_size; candidate_index++) {
                     if (rotated == shell_miller_indices[candidate_index]) {
                         row[operation_index] = candidate_index;
-                        reached[candidate_index] = true;
                         break;
                     }
                 }
+                for (int candidate_index = 0;
+                     row[operation_index] < 0 && candidate_index < shell_size;
+                     candidate_index++) {
+                    if (partner == shell_miller_indices[candidate_index]) {
+                        row[operation_index] = candidate_index;
+                        partner_row[operation_index] = 1;
+                    }
+                }
+                if (row[operation_index] >= 0) {
+                    reached[row[operation_index]] = true;
+                }
+                shell.reaches_a_partner =
+                    shell.reaches_a_partner || partner_row[operation_index] != 0;
             }
         }
     }
@@ -517,6 +561,8 @@ class PlanewaveChargeDensitySymmetrizer {
             std::vector<Complex> averaged_density(number_of_components, Complex(0.0, 0.0));
             const std::vector<int>& rotated_shell_indices =
                 shell.rotated_member_indices[shell_member_index];
+            const std::vector<std::uint8_t>& reaches_partner =
+                shell.rotated_member_is_partner[shell_member_index];
 
             for (int operation_index = 0; operation_index < number_of_averaging_operations;
                  operation_index++) {
@@ -526,6 +572,16 @@ class PlanewaveChargeDensitySymmetrizer {
 
                 int source_global_index =
                     shell.g_vector_indices[rotated_shell_indices[operation_index]];
+                /**
+                 * The partner of a stored vector: its density is the conjugate, its Miller
+                 * indices the negation.
+                 */
+                const Real orientation = reaches_partner[operation_index] != 0 ? -1.0 : 1.0;
+                const auto source_density = [&](int spin_index) {
+                    const Complex stored =
+                        charge_density_g_components[spin_index][source_global_index];
+                    return reaches_partner[operation_index] != 0 ? std::conj(stored) : stored;
+                };
 
                 if (is_non_symmorphic[operation_index]) {
                     /**
@@ -542,20 +598,17 @@ class PlanewaveChargeDensitySymmetrizer {
                     const auto& fractional_translation =
                         symmetry_operations_[averaging_operations_[operation_index]]
                             .fractional_translation;
-                    Real argument =
-                        constants::two_pi * (source_miller.x * fractional_translation.x +
-                                             source_miller.y * fractional_translation.y +
-                                             source_miller.z * fractional_translation.z);
+                    Real argument = orientation * constants::two_pi *
+                                    (source_miller.x * fractional_translation.x +
+                                     source_miller.y * fractional_translation.y +
+                                     source_miller.z * fractional_translation.z);
                     Complex phase_factor(std::cos(argument), std::sin(argument));
                     for (int spin_index = 0; spin_index < number_of_components; spin_index++) {
-                        averaged_density[spin_index] +=
-                            charge_density_g_components[spin_index][source_global_index] *
-                            phase_factor;
+                        averaged_density[spin_index] += source_density(spin_index) * phase_factor;
                     }
                 } else {
                     for (int spin_index = 0; spin_index < number_of_components; spin_index++) {
-                        averaged_density[spin_index] +=
-                            charge_density_g_components[spin_index][source_global_index];
+                        averaged_density[spin_index] += source_density(spin_index);
                     }
                 }
             }
@@ -572,6 +625,13 @@ class PlanewaveChargeDensitySymmetrizer {
 
                 int target_global_index =
                     shell.g_vector_indices[rotated_shell_indices[operation_index]];
+                const bool target_is_partner = reaches_partner[operation_index] != 0;
+                const Real orientation = target_is_partner ? -1.0 : 1.0;
+                // Store the value of the vector reached, or of its partner when that is stored.
+                const auto store = [&](int spin_index, const Complex& value) {
+                    charge_density_g_components[spin_index][target_global_index] =
+                        target_is_partner ? std::conj(value) : value;
+                };
 
                 if (is_non_symmorphic[operation_index]) {
                     /**
@@ -582,19 +642,17 @@ class PlanewaveChargeDensitySymmetrizer {
                     const auto& fractional_translation =
                         symmetry_operations_[averaging_operations_[operation_index]]
                             .fractional_translation;
-                    Real argument =
-                        constants::two_pi * (target_miller.x * fractional_translation.x +
-                                             target_miller.y * fractional_translation.y +
-                                             target_miller.z * fractional_translation.z);
+                    Real argument = orientation * constants::two_pi *
+                                    (target_miller.x * fractional_translation.x +
+                                     target_miller.y * fractional_translation.y +
+                                     target_miller.z * fractional_translation.z);
                     Complex phase_factor(std::cos(argument), -std::sin(argument));
                     for (int spin_index = 0; spin_index < number_of_components; spin_index++) {
-                        charge_density_g_components[spin_index][target_global_index] =
-                            averaged_density[spin_index] * phase_factor;
+                        store(spin_index, averaged_density[spin_index] * phase_factor);
                     }
                 } else {
                     for (int spin_index = 0; spin_index < number_of_components; spin_index++) {
-                        charge_density_g_components[spin_index][target_global_index] =
-                            averaged_density[spin_index];
+                        store(spin_index, averaged_density[spin_index]);
                     }
                 }
                 done[rotated_shell_indices[operation_index]] = true;

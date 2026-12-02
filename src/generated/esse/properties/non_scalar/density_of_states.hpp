@@ -97,12 +97,16 @@ inline void from_json(const nlohmann::json& json_input, DensityOfStatesYAxisLabe
 }
 
 enum class DensityOfStatesYAxisUnitsEnum {
-    STATES_UNITCELL
+    STATES_UNITCELL,
+    STATES_EV_UNITCELL,
+    STATES_RY_UNITCELL
 };
 
 inline void to_json(nlohmann::json& json_output, const DensityOfStatesYAxisUnitsEnum& enum_value) {
     switch (enum_value) {
         case DensityOfStatesYAxisUnitsEnum::STATES_UNITCELL: json_output = "states/unitcell"; break;
+        case DensityOfStatesYAxisUnitsEnum::STATES_EV_UNITCELL: json_output = "states/eV/unitcell"; break;
+        case DensityOfStatesYAxisUnitsEnum::STATES_RY_UNITCELL: json_output = "states/Ry/unitcell"; break;
     }
 }
 
@@ -110,6 +114,10 @@ inline void from_json(const nlohmann::json& json_input, DensityOfStatesYAxisUnit
     const auto& string_value = json_input.get<std::string>();
     if (string_value == "states/unitcell") {
         enum_value = DensityOfStatesYAxisUnitsEnum::STATES_UNITCELL;
+    } else if (string_value == "states/eV/unitcell") {
+        enum_value = DensityOfStatesYAxisUnitsEnum::STATES_EV_UNITCELL;
+    } else if (string_value == "states/Ry/unitcell") {
+        enum_value = DensityOfStatesYAxisUnitsEnum::STATES_RY_UNITCELL;
     } else {
         throw std::runtime_error("Unknown DensityOfStatesYAxisUnitsEnum: " + string_value);
     }

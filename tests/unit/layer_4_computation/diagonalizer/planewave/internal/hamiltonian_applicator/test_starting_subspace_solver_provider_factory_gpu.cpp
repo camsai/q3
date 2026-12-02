@@ -36,6 +36,7 @@ class RecordingApplicator : public PlanewaveHamiltonianApplicator {
     void apply_batch(const Complex* /*input_wavefunctions*/,
                      Complex* /*output_hamiltonian_wavefunctions*/,
                      int /*number_of_vectors*/) override {}
+    void set_kinetic_potential(const std::vector<Real>& /*kinetic_potential*/) override {}
     void invalidate_smooth_potential_cache() override {
         potential_is_valid = false;
     }

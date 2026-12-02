@@ -27,6 +27,7 @@
  * it is logged rather than thrown: WFN/RHO/vxc.dat are already on disk by then.
  */
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -55,6 +56,28 @@ inline void export_and_record_mean_field(const MeanFieldRecord& record,
         log::warn("     mean-field record not written ({}); the exported files above are "
                   "unaffected, but `q3_utility convert` will not be able to re-convert this run.",
                   error.what());
+    }
+}
+
+/**
+ * What both flavors call before they build a record for export: the run's
+ * functional is `functional_name`, and `operator_beyond_local_potential` is
+ * the part of its exchange-correlation operator that the local V_xc of a
+ * record does not hold, if there is one (the run's kinetic-energy-density
+ * source says; see
+ * PlanewaveKineticEnergyDensitySource::operator_beyond_local_potential()).
+ * When there is one, the requested format is told, and refuses if its consumer
+ * would take V_xc for the whole operator; "none" resolves to the Null
+ * exporter, which accepts, so a run that exports nothing is never refused.
+ */
+inline void require_exchange_correlation_the_mean_field_export_can_hold(
+    const InputData& input,
+    const std::string& functional_name,
+    const std::optional<std::string>& operator_beyond_local_potential) {
+    if (operator_beyond_local_potential) {
+        create_mean_field_exporter(input.mean_field_export)
+            ->refuse_exchange_correlation_beyond_local_potential(functional_name,
+                                                                 *operator_beyond_local_potential);
     }
 }
 

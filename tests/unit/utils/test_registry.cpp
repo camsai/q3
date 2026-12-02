@@ -40,6 +40,16 @@ TEST(RegistryTest, FindsAnEntryByAnyOfItsNames) {
     EXPECT_EQ(registry.find("missing"), nullptr);
 }
 
+/// An entry whose builder takes a request passes create()'s arguments on to it.
+TEST(RegistryTest, PassesCreateArgumentsToTheBuilder) {
+    Registry<NamedFactory<Widget, const std::string&>> registry;
+    registry.add(std::make_unique<NamedFactory<Widget, const std::string&>>(
+        std::vector<std::string>{"echo"}, [](const std::string& request) {
+            return std::make_unique<Widget>(Widget{"echo for " + request});
+        }));
+    EXPECT_EQ(registry.find("echo")->create("silicon")->made_by, "echo for silicon");
+}
+
 TEST(RegistryTest, RefusesASecondEntryUnderATakenName) {
     Registry<WidgetFactory> registry;
     registry.add(widget_factory({"alpha"}));

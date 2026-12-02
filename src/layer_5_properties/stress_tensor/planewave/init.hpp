@@ -254,8 +254,8 @@ compute_stress(const NormConservingPlanewaveKohnShamSCFState& scf_state,
      * the scheme ("none" contributes exact zeros), so no per-scheme branching
      * happens here; has_dispersion only gates the reporting rows.
      */
-    auto dispersion_calculator =
-        create_dispersion_calculator(dispersion_correction, crystal_structure);
+    auto dispersion_calculator = create_dispersion_calculator(
+        dispersion_correction, *scf_state.exchange_correlation, crystal_structure);
     bool has_dispersion = dispersion_calculator->name() != "none";
     Matrix3x3 dispersion_stress = dispersion_calculator->compute_gradients().stress;
     for (int direction_a = 0; direction_a < 3; direction_a++) {

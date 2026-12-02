@@ -766,6 +766,7 @@ class YAMLInputParser : public InputParser {
                     data.kpoint_grid_dimension_1 = dimensions_node[0].as<int>();
                     data.kpoint_grid_dimension_2 = dimensions_node[1].as<int>();
                     data.kpoint_grid_dimension_3 = dimensions_node[2].as<int>();
+                    data.kpoint_grid_set_by_input = true;
                 }
                 if (kpoint_grid_node["shifts"]) {
                     auto shifts_node = kpoint_grid_node["shifts"];

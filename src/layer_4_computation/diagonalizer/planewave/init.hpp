@@ -10,6 +10,7 @@
  */
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,18 @@ class PlanewaveDiagonalizer : public Diagonalizer {
      * No-op by default; overridden by solvers that support DFT+U (v1: Davidson only).
      */
     virtual void set_hubbard_d_matrix(const std::vector<Complex>* /*dense_d_matrix_column_major*/) {
+    }
+
+    /**
+     * Hand over v_τ of the spin channel about to be solved (see
+     * PlanewaveHamiltonianApplicator::set_kinetic_potential). Only a run whose
+     * functional reads τ calls it. A solver that does not pass it on refuses it
+     * rather than drop the term.
+     */
+    virtual void set_kinetic_potential(const std::vector<Real>& /*kinetic_potential*/) {
+        throw std::runtime_error(
+            "This eigensolver cannot run a functional that depends on the kinetic energy "
+            "density; use the Davidson solver.");
     }
 
     /**

@@ -683,6 +683,234 @@ energy as agreeing to 1e-7 Ry, not 1e-10.
 
 ## Resolved
 
+### Band-path re-solves did not set the diagonalizer up for their spin channel (resolved 2026-12-02)
+
+A band-path run solves every k-point forward and then re-solves a few at the start of the path
+and at each change of direction (`fix_edge_kpoints_with_backward_propagation()`), one spin
+channel after the other. The forward loop gave the diagonalizer each channel's Hubbard D matrix
+and its `v_τ` before the channel's first k-point; the re-solve loop gave it neither, so the
+first channel's re-solves ran with what the last channel had been given. Both loops now call
+one method, `prepare_diagonalizer_for_spin_channel()`.
+
+**What it changed, measured.** Nothing in the cases that can be run today. fcc Ni, PBE,
+40/160 Ry, collinear (0.61 μB), a Γ–X–W path of 21 k-points of which 12 are re-solved:
+
+| Run                           | Largest eigenvalue difference, before against after |
+| ----------------------------- | --------------------------------------------------- |
+| Spin-polarized                | 0 eV, every channel, k-point and band               |
+| Spin-polarized, U = 4 eV on d | 0 eV                                                |
+| Not spin-polarized (control)  | 0 eV                                                |
+
+The two channels differ by up to 0.83 eV along that path, so a re-solve in the wrong channel's
+potential would have shown. It did not happen: the local potential was never affected, because
+Davidson tells its applicator the spin channel on every solve and the applicator drops its
+cached potential when the channel changes. The Hubbard D matrix was assigned to the wrong
+channel, but a non-self-consistent pass currently applies a zero D matrix whichever channel it
+is given (a separate defect, not fixed here). What the fix does protect is `v_τ`: a
+spin-polarized band path with a functional of the kinetic energy density would have re-solved
+the first channel with the second channel's `v_τ`. No such run can be made with the functionals
+core ships, so that half is covered by the unit test alone.
+
+**Tests.** `PlanewavePseudopotentialKohnShamSCFIterator.EverySolveIsSetUpForItsOwnSpinChannel`
+and `.EverySpinChannelStartsFromAFreshPotentialCache` record what the diagonalizer holds at
+each solve of a spin-polarized DFT+U band path; both fail without the fix.
+
+### PAW on-site occupancies are mixed with the density (resolved 2026-11-30)
+
+**Affected:** how many SCF iterations every PAW run takes. Converged energies, forces and
+stress are unchanged within the convergence threshold.
+
+**What was wrong.** The on-site occupancies `rho_ij` are a second self-consistent quantity:
+they are recomputed from the bands every iteration and fed back through D's one-centre
+term. They were kept out of the density mixer and damped instead, moving a fixed 0.4 of
+the way to the fresh array each step, and the SCF exit asks for the occupancy residual as
+well as `dr2`. A fixed damping converges linearly however good the mixer's history is, so
+the run waited for it: a 64-atom silicon PAW cell (PBEsol, 2x2x2 k-points, threshold
+7.35e-10 Ry) had its energy and `dr2` below the threshold at iteration 21 and stopped at
+iteration 32. The occupancy residual was not printed, so the log did not show what the
+run was waiting for.
+
+**Fix.** `rho_ij` is part of the state the mixer extrapolates
+(`AuxiliaryMixingVector`): Broyden stores its residual and input differences in the same
+history entries as the density's, weights `||rho_ij^out - rho_ij^in||^2` by 0.01 beside
+the density's metric, and corrects it with the same coefficients; the linear and
+real-space mixers give it the plain linear step. The energy is assembled the way the grid
+part always was:
+
+-   the compensation charge in the output density is built from the occupancies the
+    bands produced, so `∫ρ_out·V_in` removes exactly what the band energy holds;
+-   the double counting removes `Σ ρ^out·D^oc(ρ^in)`, the on-site part of the band
+    energy;
+-   E¹ − Ẽ¹ is evaluated at the mixed occupancies and carried back to the output ones
+    by `−Σ (ρ^mix − ρ^out)·D^oc(ρ^mix)`, the one-centre half of `delta_escf`;
+-   at convergence E¹ − Ẽ¹ is evaluated at the output occupancies, as E_Hartree and
+    E_xc are at the output density.
+
+The exit condition is unchanged: `dr2` and the occupancy residual both below the
+threshold. The occupancy residual is now printed beside `dr2` on every iteration line.
+On the silicon cell above `dr2` passes at iteration 11 and the occupancy residual at
+iteration 15, so the second condition still decides when the run stops; whether it can
+be loosened is not settled by one cell and it was left as it is.
+
+**Measured.** SCF iterations over families of the committed PAW examples, each family
+the same input at lattice parameters 1 to 2% apart, because a single run's count depends
+on its trajectory (deterministic FFT planning, one thread):
+
+| family                                     | damped: mean (max) | mixed: mean (max) |
+| ------------------------------------------ | ------------------ | ----------------- |
+| Si PAW at Γ, `1e-12`                       | 125.8 (151)        | 54.6 (116)        |
+| Si PAW 2x2x2 shifted, `1e-10`              | 36.0 (42)          | 33.8 (40)         |
+| Si PAW 4x4x4, `1e-10`                      | 41.0 (42)          | 29.0 (31)         |
+| diamond PAW 4x4x4, `1e-10`                 | 22.0 (23)          | 10.4 (11)         |
+| diamond PAW at Γ, `1e-12`                  | 28.3 (30)          | 12.0 (12)         |
+| Cu PAW 4x4x4, `1e-12`                      | 54.4 (76)          | 34.6 (48)         |
+| Cu PAW 4x4x4, `1e-10`, mixing beta 0.3     | 36.0 (38)          | 17.0 (17)         |
+| Cu PAW 4x4x4, `1e-10`, two spin components | 50.0 (59)          | 36.3 (41)         |
+
+All 32 runs converge either way, and each mixed total energy is within 3.7e-9 Ry of the
+damped one (within 6e-10 Ry outside one silicon 4x4x4 cell at `1e-10`). On the 64-atom
+silicon cell the count goes from 32 to 15, the energy moves by 2e-11 Ry and the largest
+force component by 7.6e-8 Ry/bohr; on an M1 Max the run takes 266 s where it took 486 s
+(one process), and 145 s where it took 251 s (six ranks, six pools).
+
+**What a run that stops on time looks like.** A damped run waiting for its occupancies
+went on far past the threshold in everything else, and a mixed one does not, so
+quantities that are first order in the SCF residual are now converged to what the
+threshold asks and no further. On the two-atom SiC case of
+`tests/validation/test_mpi_topology_invariance.py` at `1e-12`, one rank and two ranks
+sharing a pool follow the same trajectory to round-off for 25 iterations and stop at
+iteration 36 with forces 4.4e-8 Ry/bohr apart (2.1e-8 at `1e-14`, 5e-9 at `1e-16`),
+where the damped pair, after 47 iterations, agreed to 2e-14. Each run's own forces at
+`1e-12` are 1.7e-8 and 4.6e-8 Ry/bohr from the same run taken to `1e-16`, so the gap
+between the two is the size of what either has left. That test's force
+tolerance is 1e-7 for this reason; the energy differs by 4e-13 Ry either way.
+
+With both this and the divided one-center refresh below, the same cell on one
+Perlmutter CPU node (two EPYC 7763; jobs 62278192 before and 62284953 after), wall
+seconds, one run each:
+
+| ranks x threads, pools | before | after |
+| ---------------------- | ------ | ----- |
+| 24 x 1, 6 pools        | 157.3  | 45.9  |
+| 126 x 1, 6 pools       | 215.4  | 69.5  |
+| 30 x 4, 6 pools        | 131.3  | 30.8  |
+
+and on A100s, one rank per device (jobs 62280084 and 62284955, two runs each): 150.7 s
+to 51.3 s on one and 111.8 s to 26.9 s on four. Every run takes 15 iterations where it
+took 32, its energy is within 7e-12 Ry of the earlier run's and its largest force
+component within 7.6e-8 Ry/bohr. The undisplaced cell goes from 30 iterations to 14.
+
+The weight is chosen from the same statistics. The mean counts of the eight families
+above add up to 316 at weight 0, where the mixer's norm leaves the occupancies out and
+they only follow the coefficients the density chose, to 228 at 0.01 and to 285 at 0.1;
+0.01 has the lowest mean in five of the eight families and is within two iterations of
+the best in two more (two-spin copper: 36.3 against 33.7 at 0.1), and no family is worst
+at it. Its one bad cell is silicon at Γ at +2% lattice parameter, 116 iterations where
+the other four take 29 to 58.
+`tests/validation/test_paw_occupation_mixing.py` gates copper at mixing beta 0.3 and the
+printed residual; the mixers' handling of the vector is in
+`tests/unit/layer_4_computation/iterator/internal/mixing/`.
+
+### The PAW one-center terms were computed for every atom on every rank, on one thread (resolved 2026-11-30)
+
+**Affected:** wall time of PAW runs on cells with many atoms. No result changes.
+
+**What was wrong.** D's one-centre term and E¹ − Ẽ¹ are rebuilt each SCF iteration from
+the on-site occupancies, atom by atom, on a radial times angular grid. The occupancies
+are whole on every rank by then, and every rank ran the whole loop over atoms, on one
+thread: for 64 silicon atoms 1.46 s per iteration on an M1 Max, the same on one rank and
+on six, 48 s of a 552 s run and 53 s of a 346 s one.
+
+**Fix.** The atoms are dealt out over the processes of the run
+(`ExecutionPolicy::process_index()`, round-robin), each process writes its atoms' energies
+and D corrections into a fixed-width record, and the records are summed over all
+processes (`ExecutionPolicy::sum_over_all_processes()`), which fills each slot from the
+one process that wrote it. The loop over a process's own atoms is threaded. Totals are
+not reduced: every process adds the per-atom energies up afterwards in atom order, so
+for given occupancies the energy, the four branch totals and D are bit-identical for any
+process and thread count. (The occupancies themselves come out of each pool's own mixing
+step and can differ between pools in the last bits; each atom's terms are computed from
+one process's copy, so D is the same on every process either way.) The GGA work arrays of the LibXC wrapper, which belonged to the functional object
+and would have been shared by the threads, are now per thread.
+
+**Measured,** same cell, M1 Max, summed over the run's 33 refreshes: 48.1 s to 6.9 s on
+one process with ten threads, and 53.4 s to 5.3 s on six ranks; the runs go from 552 s to
+486 s and from 346 s to 251 s, with the SCF trajectory and the forces unchanged (largest
+force difference 4e-11 Ry/bohr, the run-to-run level). On one Perlmutter CPU node (two
+EPYC 7763) the summed refresh of the same cell went from 77 s at 24 ranks and 84 s at 126
+to 1.7 s and 0.7 s over a run less than half as long (15 refreshes where there were 33),
+and to 0.6 s at 30 ranks of four threads. `tests/unit/layer_4_computation/paw/one_center/test_scf_terms.cpp` holds the
+comparisons across simulated process counts and thread counts, and
+`test_scf_terms_mpi.cpp` the same on real ranks.
+
+### A Γ-only run was never symmetrized (resolved 2026-11-21)
+
+**Affected:** every run on a single Γ point in the half-sphere representation (the default
+for a 1×1×1 unshifted mesh), and in particular a functional of the kinetic energy density
+there.
+
+**What was wrong.** The half sphere stores one G of each ±G pair, and the density
+symmetrizer stood down on it entirely. A Γ-only run whose occupied levels fill every
+degenerate level gives a symmetric density by itself and lost nothing; one that fills part
+of a degenerate level does not, and nothing restored the symmetry. The first SCF step of a
+meta-GGA, taken from an estimated τ, does exactly that on silicon: a singlet crosses the
+triply degenerate valence top, two of its three states are filled, and the unsymmetrized
+fields diverged. #388 worked around it by running such a functional on the whole sphere at
+Γ, at about twice the cost.
+
+**Fix.** A rotation that carries a stored G to one whose partner −G is stored reads, and
+writes back, the complex conjugate there (the density is real), with the non-symmorphic
+phase taken from the vector itself. A G whose orbit is only itself and its partner is now
+averaged too. The workaround is gone: a functional of τ runs Γ on the half sphere. Where
+the half sphere's density was already symmetric nothing changes beyond rounding.
+
+**Measured,** two-atom silicon, Perdew-Zunger plus ∫ τ (1 + 20 ρ), a single Γ point:
+
+|        | Half sphere                    |
+| ------ | ------------------------------ |
+| Before | diverged (whole sphere needed) |
+| After  | converges to −2.638307 Ry      |
+
+**Tests.** `PlanewaveChargeDensitySymmetrizer.HalfSphereAverageEqualsTheWholeSpheres`
+symmetrizes one pseudo-random density on both representations of bond-centred silicon (non-symmorphic),
+its 2×2×2 supercell (384 operations) and wurtzite SiC (screw axis, polar) and requires the
+half sphere's components to equal the whole sphere's to 1e-12; it fails without the fix.
+`KineticEnergyDensityFunctionalIntegration.StrongPositionDependentKineticPotentialConverges`
+now runs Γ on the half sphere.
+
+### A non-self-consistent pass dropped the kinetic-energy-density term (resolved 2026-11-21)
+
+**Affected:** a non-self-consistent or band-structure run that continues an SCF with a
+functional of the kinetic energy density τ (any model that reads τ, such as one a
+build-time add-on registers).
+
+**What was wrong.** Part of such a functional's potential is not a local potential: it
+enters the Hamiltonian as −½∇·(v_τ∇ψ). The checkpoint the pass starts from carried V_eff
+and nothing else, and the pass never evaluates the functional before it diagonalizes, so
+every band came from a Hamiltonian without that term -- one the SCF never converged in --
+and nothing said so.
+
+**Fix.** Checkpoint version 4 carries τ and `v_τ` per spin channel beside `V_eff`. A run whose
+functional does not read τ still writes version 3, byte for byte, and older files read with
+neither field. The pass hands them to the Hamiltonian as a
+frozen source (`CheckpointPlanewaveKineticEnergyDensitySource`), and refuses, before
+its first solve, a functional that reads τ when the checkpoint has no `v_τ` for it.
+
+**Measured,** two-atom silicon, the test functional Perdew-Zunger plus
+0.3 ∫ τ (1 + 20 ρ), 20/80 Ry, the four valence bands at the first irreducible point of the
+SCF's own 2×2×2 mesh, against the SCF's eigenvalues there:
+
+|                      | Largest difference                                |
+| -------------------- | ------------------------------------------------- |
+| Before (no v_τ term) | 0.708 Ry                                          |
+| After                | below 1e-6 Ry (zero to the six decimals recorded) |
+
+**Tests.** `KineticEnergyDensityFunctionalIntegration.NonSelfConsistentPassAppliesTheSavedKineticPotential`
+runs the SCF and the pass, checks the bands agree, that zeroing the saved `v_τ` moves them by
+more than 0.01 Ry, and that a checkpoint without `v_τ` is refused; it fails without the fix.
+The checkpoint round-trip and a version-3 file are covered in `test_q3.cpp`, the frozen
+source in `source/test_checkpoint.cpp`.
+
 ### The device eigensolver solved its subspace eigenproblem on the host (resolved 2026-11-17, CUDA)
 
 **Affected:** `q3_gpu_cuda` and `q3_mpi_gpu_cuda`, one rank per device.

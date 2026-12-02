@@ -53,6 +53,29 @@ const ::testing::Environment* const mpi_environment =
 
 // ── Layer-0 process group topology ────────────────────────────────────────────
 
+TEST(MPIExecutionPolicyTest, SumOverAllProcessesFillsEachSlotFromTheProcessThatWroteIt) {
+    /**
+     * The contract the PAW one-center terms rest on: an array in which each
+     * element is written by one process and zero on the rest comes back whole
+     * and bit-identical on every process, and it does so over the world, not
+     * the group, so a pooled topology does not shrink the sum.
+     */
+    execution::MPIExecutionPolicy policy;
+    EXPECT_EQ(policy.process_index(), policy.world_rank_index());
+    policy.configure_group_topology(policy.world_size());
+
+    const int number_of_elements = 3 * policy.number_of_processes() + 1;
+    auto value_of = [](int element) { return 0.1 + 1.0 / 3.0 * element; };
+    std::vector<Real> values(static_cast<size_t>(number_of_elements), 0.0);
+    for (int element = 0; element < number_of_elements; element++) {
+        if (element % policy.number_of_processes() == policy.process_index())
+            values[static_cast<size_t>(element)] = value_of(element);
+    }
+    policy.sum_over_all_processes(values.data(), number_of_elements);
+    for (int element = 0; element < number_of_elements; element++)
+        EXPECT_EQ(values[static_cast<size_t>(element)], value_of(element)) << element;
+}
+
 TEST(MPIExecutionPolicyTest, WorldRankAndSizeAreConsistent) {
     execution::MPIExecutionPolicy policy;
     EXPECT_GE(policy.world_size(), 1);

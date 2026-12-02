@@ -99,10 +99,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -128,7 +128,7 @@ jobs:
           echo "dir=$(ccache --get-config cache_dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.ccache.outputs.dir }}
           # Per architecture: an arm64 object is no use to an x86-64 build.
@@ -197,7 +197,7 @@ jobs:
 
       - name: Upload the benchmark record
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-records-${{ matrix.label }}
           path: |
