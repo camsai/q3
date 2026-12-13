@@ -58,8 +58,16 @@ on:
 
 concurrency:
   # Only the newest answer for a pull request matters: a label added while a
-  # run is in flight supersedes it.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  # run is in flight supersedes it. An edit that cannot change the answer -- the
+  # title, or a body that names `numerics-change` neither before nor after --
+  # gets a group of its own, so it neither cancels the run in flight nor starts
+  # one (the job below skips it). Every body edit used to rerun both builds.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number }}${{
+    (github.event.action == 'edited' && github.event.changes.base == null &&
+    !contains(github.event.changes.body.from, 'numerics-change') &&
+    !contains(github.event.pull_request.body, 'numerics-change'))
+    && format('-ignored-edit-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -67,6 +75,11 @@ permissions:
 
 jobs:
   parity:
+    # The same test as the concurrency group's: skip an edit that cannot change the answer.
+    if: >-
+      github.event.action != 'edited' || github.event.changes.base != null ||
+      contains(github.event.changes.body.from, 'numerics-change') ||
+      contains(github.event.pull_request.body, 'numerics-change')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 

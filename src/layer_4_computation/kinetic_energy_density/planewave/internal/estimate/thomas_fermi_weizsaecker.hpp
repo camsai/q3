@@ -33,6 +33,7 @@
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/von_weizsaecker.hpp"
 
 namespace q3 {
@@ -72,6 +73,13 @@ class ThomasFermiWeizsaeckerPlanewaveKineticEnergyDensityEstimate
         throw std::logic_error(
             "The orbitals' kinetic energy density was asked for before any orbitals existed: "
             "the self-consistent cycle reported no diagonalization yet.");
+    }
+
+    /// Unmeasured: there are no earlier orbitals for τ to have settled against.
+    [[nodiscard]] Real residual_of(
+        const std::vector<std::vector<Real>>& /*later_orbital_values_by_spin*/,
+        const std::vector<std::vector<Real>>& /*kinetic_potential_by_spin*/) const override {
+        return unmeasured_kinetic_energy_density_residual;
     }
 
   private:

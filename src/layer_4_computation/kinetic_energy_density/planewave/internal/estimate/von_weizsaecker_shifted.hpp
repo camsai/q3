@@ -28,6 +28,7 @@
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/init.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/von_weizsaecker.hpp"
 
 namespace q3 {
@@ -46,7 +47,9 @@ class VonWeizsaeckerShiftedPlanewaveKineticEnergyDensityEstimate
         const std::vector<std::vector<Real>>& orbital_density_by_spin,
         const PlanewaveBasis& basis,
         const Crystal& crystal_structure)
-        : von_weizsaecker_(basis, crystal_structure)
+        : point_volume_(crystal_structure.cell_volume() /
+                        static_cast<Real>(basis.fft_rho().total_grid_points()))
+        , von_weizsaecker_(basis, crystal_structure)
         , orbital_values_by_spin_(std::move(orbital_values_by_spin))
         , von_weizsaecker_of_orbital_density_(von_weizsaecker_.values(orbital_density_by_spin)) {}
 
@@ -69,7 +72,19 @@ class VonWeizsaeckerShiftedPlanewaveKineticEnergyDensityEstimate
         return orbital_values_by_spin_;
     }
 
+    /// The change from these orbitals' τ to the later ones', as kinetic_energy_density_residual().
+    [[nodiscard]] Real
+    residual_of(const std::vector<std::vector<Real>>& later_orbital_values_by_spin,
+                const std::vector<std::vector<Real>>& kinetic_potential_by_spin) const override {
+        return kinetic_energy_density_residual(orbital_values_by_spin_,
+                                               later_orbital_values_by_spin,
+                                               kinetic_potential_by_spin,
+                                               point_volume_);
+    }
+
   private:
+    /// The volume of one density grid point, bohr³.
+    Real point_volume_;
     PlanewaveVonWeizsaeckerKineticEnergyDensity von_weizsaecker_;
     std::vector<std::vector<Real>> orbital_values_by_spin_;
     /// τ_W of the orbitals' own density.

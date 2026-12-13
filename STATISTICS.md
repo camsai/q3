@@ -6,11 +6,11 @@
 
 | Metric | Value |
 | ------ | ----: |
-| Header files (`.hpp`) | 615 |
+| Header files (`.hpp`) | 646 |
 | Translation units (`.cpp`/`.cu`/`.mm`) | 31 |
-| Lines of C++ (non-empty) | 99,734 |
-| C++ unit/integration tests | 2,089 |
-| Python validation tests | 235 |
+| Lines of C++ (non-empty) | 103,481 |
+| C++ unit/integration tests | 2,221 |
+| Python validation tests | 245 |
 | Python regression tests | 37 |
 | C++ standard | C++17 |
 | Build style | Header-heavy library + `q3`, `q3_mpi`, `q3_gpu_*`, `q3_utility` executables |

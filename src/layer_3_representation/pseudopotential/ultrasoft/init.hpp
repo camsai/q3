@@ -16,6 +16,8 @@
  * R. Car, C. Lee & D. Vanderbilt, Phys. Rev. B 47, 10142 (1993).
  */
 
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
@@ -38,6 +40,22 @@ class UltrasoftPseudopotential : public Pseudopotential {
 
     [[nodiscard]] bool has_augmentation_charges() const override {
         return true;
+    }
+
+    /**
+     * The augmentation part of τ. An ultrasoft density has a part beyond its
+     * orbitals', the augmentation charges, and so would its kinetic energy
+     * density: ½ Σ ρ_ij (∇φ_i·∇φ_j − ∇φ̃_i·∇φ̃_j). Q3 builds that from a PAW
+     * dataset's partial waves; it does not read the reconstruction orbitals an
+     * ultrasoft file may also carry (PP_GIPAW_ORBITALS), so for an ultrasoft
+     * dataset that part cannot be built.
+     */
+    [[nodiscard]] std::optional<std::string> kinetic_energy_density_refusal() const override {
+        return "The dataset for " + element +
+               " is ultrasoft. The augmentation part of the kinetic energy density is built "
+               "from a PAW dataset's partial waves, and the reconstruction orbitals an ultrasoft "
+               "file may carry are not read for it, so that part cannot be built for this "
+               "dataset. Use PAW or norm-conserving datasets with this functional.";
     }
 
     // ---- Ultrasoft-specific fields ----

@@ -58,4 +58,10 @@ TEST(ValencePlanewaveExchangeCorrelationDensity, AddsNoShareOfTheKineticEnergyDe
     for (Real value : evaluation.density_derivative_by_spin[0]) {
         ASSERT_EQ(value, 0.0);
     }
+
+    // With no share of τ, any added charge feels V_xc itself.
+    const std::vector<Complex> exchange_correlation_potential_g = {Complex(-0.6, 0.0),
+                                                                   Complex(0.01, -0.02)};
+    EXPECT_EQ(density.core_charge_potential_g(exchange_correlation_potential_g),
+              exchange_correlation_potential_g);
 }

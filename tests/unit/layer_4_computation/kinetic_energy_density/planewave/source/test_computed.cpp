@@ -11,6 +11,7 @@
 #include "layer_4_computation/iterator/kohn_sham/planewave/execution/serial.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/accumulator.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/thomas_fermi_weizsaecker.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/computed.hpp"
 #include "recording_planewave_diagonalizer.hpp"
 #include "utils/converged_silicon.hpp"
@@ -192,4 +193,27 @@ TEST_F(ComputedSourceFixture, LastEvaluationIsTheTauReadAndTheKineticPotentialRe
 TEST_F(ComputedSourceFixture, NamesTheTermBeyondTheLocalPotential) {
     EXPECT_TRUE(source()->operator_beyond_local_potential().has_value());
     EXPECT_NO_THROW(source()->dropped_for_functional_of_the_density("pbe"));
+}
+
+/**
+ * The residual says how far the orbitals' τ moved between two reports of the
+ * orbitals. One report cannot show τ to be stationary, and neither can two
+ * with no v_τ to weigh the change with; the same orbitals reported twice, with
+ * a v_τ in force, have not moved at all.
+ */
+TEST_F(ComputedSourceFixture, ResidualIsUnconvergedUntilTwoSetsOfOrbitalsAreWeighed) {
+    const Real unconverged = unmeasured_kinetic_energy_density_residual;
+
+    const auto without_kinetic_potential = source();
+    EXPECT_EQ(without_kinetic_potential->residual(), unconverged);
+    without_kinetic_potential->orbitals_changed(orbital_density_by_spin_);
+    without_kinetic_potential->orbitals_changed(orbital_density_by_spin_);
+    EXPECT_EQ(without_kinetic_potential->residual(), unconverged);
+
+    const auto computed_source = source();
+    computed_source->add_derivative(0, kinetic_potential());
+    computed_source->orbitals_changed(orbital_density_by_spin_);
+    EXPECT_EQ(computed_source->residual(), unconverged);
+    computed_source->orbitals_changed(orbital_density_by_spin_);
+    EXPECT_EQ(computed_source->residual(), 0.0);
 }

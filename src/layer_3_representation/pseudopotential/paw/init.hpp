@@ -9,22 +9,24 @@
  * so the augmentation storage and the machinery built on it are shared rather
  * than duplicated. What PAW adds on top is the one-center data that makes the
  * transformation exact: the all-electron and pseudo partial waves, the
- * all-electron core density and local potential, and the multipole moments of
- * the compensation charge.
+ * all-electron core density and local potential, the multipole moments of the
+ * compensation charge, and the frozen core's orbitals, from which the core's
+ * kinetic energy density is built for a functional that reads it.
  *
- * Reading a PAW dataset is supported; running an SCF with one is not yet.
- * load_pseudopotentials() rejects PAW at the point pseudopotentials enter a
- * calculation, so a PAW file can never be silently treated as NC or US by the
- * downstream factories (which dispatch on pseudopotential_type_enum()).
+ * The downstream factories dispatch on pseudopotential_type_enum(), so a PAW
+ * file is never silently treated as norm-conserving or ultrasoft.
  */
 
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "layer_0_core/types/init.hpp"
 #include "layer_3_representation/pseudopotential/internal/charge_core.hpp"
+#include "layer_3_representation/pseudopotential/internal/core_orbital.hpp"
 #include "layer_3_representation/pseudopotential/internal/partial_wave.hpp"
 #include "layer_3_representation/pseudopotential/internal/potential_local.hpp"
+#include "layer_3_representation/pseudopotential/paw/internal/core_kinetic_energy_density.hpp"
 #include "layer_3_representation/pseudopotential/ultrasoft/init.hpp"
 
 namespace q3 {
@@ -68,6 +70,38 @@ class PawPseudopotential : public UltrasoftPseudopotential {
         return true;
     }
 
+    /**
+     * A PAW dataset tabulates the partial waves the augmentation part of τ is
+     * made of, so what it can lack is its core's τ: refused when that cannot be
+     * built, with the reason the construction gives (orbitals that do not give
+     * the core density, none tabulated for a core included, or a pseudized
+     * core that does not meet the all-electron one).
+     */
+    [[nodiscard]] std::optional<std::string> kinetic_energy_density_refusal() const override {
+        return PawCoreKineticEnergyDensity::refusal(
+            *this, core_orbitals, charge_core_all_electron.radial_values);
+    }
+
+    /**
+     * The frozen core's kinetic energy density, all-electron and pseudized,
+     * built from the core orbitals (PawCoreKineticEnergyDensity), which refuses
+     * a dataset whose core it cannot be built for. The one place the core's τ
+     * comes from: the one-center terms read both halves, and the plane-wave
+     * grid the pseudized one through core_kinetic_energy_density_pseudized().
+     */
+    [[nodiscard]] virtual PawCoreKineticEnergyDensity core_kinetic_energy_density() const {
+        return PawCoreKineticEnergyDensity(
+            *this, core_orbitals, charge_core_all_electron.radial_values);
+    }
+
+    /**
+     * The pseudized half of core_kinetic_energy_density(); zeros for a dataset without a pseudized
+     * core.
+     */
+    [[nodiscard]] std::vector<Real> core_kinetic_energy_density_pseudized() const final {
+        return core_kinetic_energy_density().pseudized();
+    }
+
     // ---- One-center basis ----
 
     /// All-electron partial waves φ_i(r), one per projector channel.
@@ -83,6 +117,22 @@ class PawPseudopotential : public UltrasoftPseudopotential {
     ChargeCore charge_core_all_electron;
     /// All-electron local potential (Ry); diverges as -2Z/r toward the origin.
     PotentialLocal potential_local_all_electron;
+
+    /**
+     * The frozen core's orbitals, when the dataset tabulates them (a UPF file
+     * does in its reconstruction section, PP_GIPAW_CORE_ORBITALS).
+     *
+     * The all-electron core density above is their sum and needs none of them.
+     * They are kept for the one thing the density cannot give: the core's
+     * kinetic energy density, which a functional that reads τ needs on the
+     * one-center grids and, pseudized, on the plane-wave grid
+     * (core_kinetic_energy_density()).
+     *
+     * Empty when the dataset has no core, and when it has one and does not
+     * tabulate its orbitals; the two are told apart where the orbitals are
+     * used, by whether the core density is zero.
+     */
+    std::vector<CoreOrbital> core_orbitals;
 
     // ---- Compensation-charge moments ----
 

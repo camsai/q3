@@ -20,10 +20,13 @@
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/factory.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/silicon_density_grid.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_evaluation.hpp"
+#include "layer_4_computation/effective_potential/planewave/internal/squared_kinetic_energy_density_functional.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/execution/serial.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/von_weizsaecker.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/null.hpp"
 
 using namespace q3;
+using test_support::SquaredKineticEnergyDensityFunctional;
 
 namespace {
 
@@ -136,31 +139,6 @@ class PulledGradientCorrectedFunctional : public XCFunctional {
 };
 
 /**
- * A plane-wave basis for FCC silicon and smooth synthetic densities on its grid.
- * E = ∫ τ² d³r in Hartree: a functional of the kinetic energy density alone.
- */
-class SquaredKineticEnergyDensityFunctional : public XCFunctional {
-  public:
-    [[nodiscard]] Real evaluate(ExchangeCorrelationEvaluation& evaluation) const override {
-        const std::vector<Real>& kinetic_energy_density = evaluation.kinetic_energy_density(0);
-        const Real point_volume = evaluation.whole_cell_grid().point_volume();
-        Real energy = 0.0;
-        std::vector<Real> derivative(kinetic_energy_density.size());
-        for (std::size_t point = 0; point < derivative.size(); ++point) {
-            energy += kinetic_energy_density[point] * kinetic_energy_density[point];
-            // Rydberg per unit of τ: twice the Hartree derivative 2τ.
-            derivative[point] = 4.0 * kinetic_energy_density[point];
-        }
-        evaluation.add_kinetic_energy_density_derivative(0, derivative);
-        return 2.0 * energy * point_volume;
-    }
-
-    [[nodiscard]] std::string name() const override {
-        return "squared-kinetic-energy-density";
-    }
-};
-
-/**
  * The shared silicon cell on an 8/32 Ry basis, finer than the shared fixture's
  * default: the finite-difference checks below compare against derivatives taken
  * on this grid, with the densities built here.
@@ -213,7 +191,8 @@ class PlanewaveExchangeCorrelationEvaluationTest : public ::testing::Test {
             valence_density_,
             static_cast<int>(valence_density_.size()),
             core_charge_density_g_,
-            core_charge_density_real_);
+            core_charge_density_real_,
+            core_kinetic_energy_density_);
     }
 
     /// Evaluate `functional` on the current density; returns {energy, potential energy}.
@@ -240,6 +219,8 @@ class PlanewaveExchangeCorrelationEvaluationTest : public ::testing::Test {
     std::vector<std::vector<Real>> valence_density_;
     std::vector<Real> core_charge_density_real_;
     std::vector<Complex> core_charge_density_g_;
+    /// The τ a core charge without one of its own is given, as a norm-conserving run gives it.
+    VonWeizsaeckerPlanewaveCoreKineticEnergyDensity core_kinetic_energy_density_;
     NullPlanewaveKineticEnergyDensitySource no_kinetic_energy_density_;
 };
 

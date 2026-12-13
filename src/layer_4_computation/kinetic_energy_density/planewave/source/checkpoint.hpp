@@ -115,6 +115,11 @@ class CheckpointPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEne
     void
     orbitals_changed(const std::vector<std::vector<Real>>& /*orbital_density_by_spin*/) override {}
 
+    /// Zero: the stored τ is frozen.
+    [[nodiscard]] Real residual() const override {
+        return 0.0;
+    }
+
     /// Nothing to discard: v_τ is the saved one.
     void begin_evaluation() override {}
 

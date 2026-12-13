@@ -41,6 +41,11 @@ class NullPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnergyDen
     void
     orbitals_changed(const std::vector<std::vector<Real>>& /*orbital_density_by_spin*/) override {}
 
+    /// Zero: there is no τ to be stationary or not, so convergence is the density's alone.
+    [[nodiscard]] Real residual() const override {
+        return 0.0;
+    }
+
     /// Nothing to discard.
     void begin_evaluation() override {}
 

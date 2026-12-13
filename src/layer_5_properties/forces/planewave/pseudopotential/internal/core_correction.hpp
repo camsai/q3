@@ -38,12 +38,18 @@ class CoreCorrectionForceCalculator {
         , structure_factor_calculator_(structure_factor_calculator) {}
 
     /**
-     * F_{s,α} = Ω G_α ρ_core(|G|) Im[V_XC(G) e^{+iGτ_s}]  (full sphere, no ×2), for the
-     * atoms of species with a core charge. The weight ρ_core(|G|) V_XC(G) is formed here,
+     * F_{s,α} = Ω G_α ρ_core(|G|) Im[V(G) e^{+iGτ_s}]  (full sphere, no ×2), for the
+     * atoms of species with a core charge. The weight ρ_core(|G|) V(G) is formed here,
      * once per species and G-vector; the sum against each atom's phases is the structure
      * factor calculator's.
+     *
+     * V is `core_charge_exchange_correlation_potential_g`, ∂E_xc/∂ρ_core: the potential a
+     * core charge moved at a fixed valence density feels. It is V_xc for a functional of
+     * the density and its gradient; for one that reads the kinetic energy density the two
+     * differ (EffectivePotentialResult), and V_xc here would add a term the energy has not.
      */
-    std::vector<Vector3D> compute(const std::vector<Complex>& exchange_correlation_potential_g) {
+    std::vector<Vector3D>
+    compute(const std::vector<Complex>& core_charge_exchange_correlation_potential_g) {
         const int number_of_atoms = crystal_structure_.number_of_atoms();
         if (!pseudopotential_basis_.has_nonlinear_core_correction()) {
             return std::vector<Vector3D>(static_cast<std::size_t>(number_of_atoms),
@@ -96,7 +102,7 @@ class CoreCorrectionForceCalculator {
                 weights[entry] = half_sphere_scale *
                                  pseudopotential_basis_.interpolate_core_charge_density(
                                      species_index, g_vector_magnitude) *
-                                 exchange_correlation_potential_g[g_vector_index];
+                                 core_charge_exchange_correlation_potential_g[g_vector_index];
             }
             phase_weights.push_back(std::move(weights));
         }

@@ -92,7 +92,34 @@ PAW dispatch is explicit and never falls through to NC/US behavior.
         average left a covariance violation of 0.272 and moved 0.114 on a second pass;
         both are now at 1e-16, gated by four cases in
         `tests/unit/layer_4_computation/effective_potential/internal/hubbard/test_hubbard.cpp`
--   [ ] **[L]** **Advanced functionals for PAW** — the missing meta-GGA kinetic-energy-density one-center terms
+-   [ ] **[M]** **Meta-GGAs with PAW datasets: what is left** — r2SCAN, SCAN and TPSS run
+        with PAW datasets, with forces ([FUNCTIONALITY.md](FUNCTIONALITY.md) §1.3). Still
+        to do:
+        (a) take the pseudized core τ from the dataset where a format states it. A UPF
+        file does not, so Q3 builds one, and the result depends on the shape chosen. With
+        r2SCAN, against the shipped shape: the same idea with a constant kinetic energy per
+        electron moves the energy by 0.01 mRy (diamond) and 0.04 mRy (silicon) and the
+        lattice constant by under 0.1 mÅ; a Thomas-Fermi-like or von Weizsäcker-like shape
+        by 2 to 3 mRy and up to 4.5 mÅ (silicon); leaving it out by 17 to 28 mRy and 6 to
+        7 mÅ. A reader for a format that states the pair, as PAW-XML does, takes the
+        choice away;
+        (b) the two limitations in [KNOWN-ISSUES.md](KNOWN-ISSUES.md): the example silicon
+        dataset above about 26 Ry, and the finer density grid a meta-GGA needs, on which
+        copper's lattice constant waits;
+        (c) a magnetic run: two spin channels are tested against the unpolarized result on
+        diamond, and no PAW run that keeps a moment has been made with a meta-GGA;
+        (d) datasets in a one-center convention other than the absolute one, whose
+        atomic reference state is not implemented for a functional of τ and is refused;
+        (e) SCAN and TPSS on a PAW run of their own: they go through the same code as
+        r2SCAN, which is the one that was run;
+        (f) the stress, with every meta-GGA's (§1.2);
+        (g) a machine-learned functional with PAW: it has no pointwise form to evaluate
+        on the radial grids, so it needs a formulation of its own;
+        (h) ultrasoft datasets, which stay refused: Q3 builds the augmentation of τ from a
+        PAW dataset's partial waves and does not read the reconstruction orbitals an
+        ultrasoft file may carry (`PP_GIPAW_ORBITALS`), which is what would lift it.
+        The cost of the pseudized core τ's force term and the design follow-ups of the
+        one-center terms are in §2.1 and §3.3.
 
 ### 1.2 Electronic structure
 
@@ -138,9 +165,8 @@ PAW dispatch is explicit and never falls through to NC/US behavior.
         density: a GPU run applies it on the host, after a device synchronization;
         (d) a strain derivative, so the stress tensor and cell relaxation work — today a run
         skips the stress and records why under `runtime_log.incomplete.stress`;
-        (e) PAW datasets, whose one-center terms evaluate the functional on radial grids, and
-        ultrasoft datasets with a functional that reads τ, whose augmentation part of τ is
-        missing;
+        (e) PAW datasets, whose one-center terms evaluate the functional on radial grids
+        ("Meta-GGAs with PAW datasets" in §1.1 has the steps);
         (f) a density grid distributed over MPI ranks (one rank per k-point pool is required)
         and evaluation on the GPU;
         (g) dispersion parameters chosen by the functional: `d3bj` carries PBE's damping
@@ -503,6 +529,18 @@ density|` lies within a sphere of radius = half the shortest lattice vector, cen
 ## 2. Performance (HPC)
 
 ### 2.1 CPU
+
+-   [ ] **[S]** **The pseudized core τ's force term once, at force time** — a PAW run with a
+        functional of τ pushes `∂/∂R ∫ v_τ τ̃_c` from every evaluation and every spin
+        channel (`PseudizedPlanewaveCoreKineticEnergyDensity::push_share_derivative()`): a
+        transform of `v_τ` and a phase sum each time, of which the forces read only the
+        last evaluation's, and none when they are off. The term is linear in `v_τ`, so one
+        sum over `Σ_σ v_τσ / n_spin` at force time, beside `CoreCorrectionForceCalculator`,
+        gives the same force; it needs `v_τ` in the SCF state, which the checkpoint
+        snapshot already takes (`last_evaluation()`), and the per-species τ̃_c(q) tables
+        there. Gate: the forces of the diamond r2SCAN deck in
+        `tests/validation/test_paw_meta_gga.py` to rounding, and the evaluation count of
+        that run's profile.
 
 -   [ ] **[S]** **Converge a non-self-consistent pass's empty bands to its tolerance** — a
         single pass lets an empty band stop once its eigenvalue moves by less than 1e-5 Ry
@@ -1356,6 +1394,12 @@ dftd3_threebody=.false.` and ignoring what the file said, so `vdw_corr='dft-d3'`
         fell outside the stored charge-density G-set, and the largest computed imaginary part
         was ~7e-16 eV, both consistent with the derivation being exact for the standard dual=4
         cutoff ratio. Left open:
+    -   **[M] A functional of the kinetic energy density is refused** — the export stops for
+        a functional that reads τ. `vxc.dat` holds `<psi_nk|Vxc|psi_nk>` of the local potential
+        alone, and such a functional also acts on the orbitals through `−½∇·(v_τ∇ψ)`, which
+        the mean-field record does not carry. To lift the refusal: carry `v_τ` per spin channel
+        in the mean-field record (and its checkpoint), and add `½∫ v_τ |∇psi_nk|²` to each
+        `vxc.dat` element.
     -   **HDF5 `WFN.h5`/`RHO.h5`/`vxc.h5` not implemented** — only the original Fortran-binary/
         ASCII formats are supported; modern BerkeleyGW increasingly expects the HDF5 variant.
     -   **Spin-polarized (LSDA) and gamma-only coverage unverified end-to-end** — the LSDA body
@@ -1448,6 +1492,37 @@ dftd3_threebody=.false.` and ignoring what the file said, so `vdw_corr='dft-d3'`
 
 ### 3.3 Conventions & cleanup
 
+-   [ ] **[M]** **PAW one-center terms and datasets: the redesigns the meta-GGA review left** —
+        camsai/q3#405's review closed in that PR what it could without moving numbers or
+        redesigning code it did not introduce; what is left, each its own change:
+        (a) the meta-GGA variant's per-species state (quadrature, harmonics and their
+        gradients, core τ, pair functions, core densities) in an object the species
+        context owns, returned by `prepare_species()`, in place of the map keyed by the
+        dataset's address. Gate: the PAW cases of the parity matrix bit-identical, and the
+        one-center unit gates (threads, processes, mixed species) with r2SCAN;
+        (b) a narrow evaluator, "this species' terms at these occupancies", for a
+        one-center convention that rebuilds a reference state, in place of
+        `describe_reference_state()` handing over a functional and its angular tables, which
+        is what `RefusingPointwiseExchangeCorrelation` exists for. The convention would
+        then also apply its own core correction, which both variants read today from
+        `OneCenterOptions::subtract_core_exchange_correlation`. Gate: the add-on's test
+        that D is the derivative of the energy in the atomic-reference convention, and a
+        meta-GGA reference-state test;
+        (c) LDA versus GGA by dispatch, not by the gradient flag and the nullable
+        harmonic-gradient pointer of `PointwiseOneCenterAtomTerms` (pre-existing); one
+        routine for both spin modes, as the meta-GGA variant has; species contexts for PAW
+        species only, with an atom-to-context index, in place of the null dataset pointer;
+        and no `dynamic_cast` in `PawOneCenterTerms::build()`. Gate: the PAW cases of the
+        parity matrix bit-identical, and the one-center unit gates;
+        (d) a core charge chosen by the reader as an object, with a variant for no core
+        and one for a core that comes with no τ, in place of the 37 reads of
+        `has_nonlinear_core_correction` across 13 files; the τ refusal of a
+        norm-conserving dataset with a core charge would then be that variant's. Gate: the
+        whole parity matrix bit-identical;
+        (e) the second and penultimate points of `derivative_in_index_space()` take the
+        fully one-sided five-point stencil; the off-centre one, (−3, −10, 18, −6, 1)/12,
+        has a quarter of its error. A `numerics-change` for every PAW GGA and meta-GGA,
+        so it wants the parity matrix and the `numerics-change` label.
 -   [ ] **[S]** **`LocalOrbitalHamiltonian::maximum_hamiltonian_magnitude_beyond` has no caller**
         (`src/layer_3_representation/local_orbital/init.hpp`). The decay of H(R) is measured
         by `HamiltonianDecay::measured_on`, over shells rather than beyond a radius; delete

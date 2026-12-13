@@ -115,7 +115,10 @@ Such a functional may read the **kinetic energy density** τ, as a meta-GGA does
 norm-conserving pseudopotentials the SCF rebuilds τ from the orbitals every iteration,
 applies the functional's derivative with respect to it in the Hamiltonian as
 `−½∇·(v_τ∇ψ)`, and removes `∫v_τ τ` from the band energy; a core charge from a nonlinear core
-correction is given its von Weizsäcker share of τ. The checkpoint carries τ and `v_τ`, so a
+correction is given its von Weizsäcker share of τ, and its force and stress are taken with
+the potential the core charge feels, which that share makes different from `V_xc`. The cycle
+converges on the change of τ between diagonalizations as well as on the density residual,
+since τ is not mixed. The checkpoint carries τ and `v_τ`, so a
 non-self-consistent or band-structure run applies the same term the SCF converged with.
 The GPU binaries run such a functional too: the device applicator applies the term on the
 host, from the device's own (host-addressable) vectors, once its queued kernels finish.
@@ -144,6 +147,50 @@ densities: Q3 its von Weizsäcker share, pw.x none. On the ONCV dataset `Si.upf`
 differ by 17 mRy (r2SCAN) and 20 mRy (SCAN), and with Q3's core share removed they agree
 to 1e-8 Ry. Which convention Q3 keeps, the core-correction force such a share needs, and
 the meta-GGA stress are in [TODOs.md](TODOs.md) §1.2.
+
+**With PAW datasets** the same functionals run, following Sun et al., Phys. Rev. B 84,
+035117 (2011). On the plane-wave grid the run is the norm-conserving one: τ of the pseudo
+orbitals and the term `−½∇·(v_τ∇ψ)`. The augmentation is on each atom's radial grid, where
+the one-center terms evaluate the functional with `τ¹ = ½Σρ_ij ∇φ_i·∇φ_j` from the
+dataset's all-electron partial waves and with the same sum over its pseudo partial waves,
+and `D_ij` gains `½∫v_τ ∇φ_i·∇φ_j`, all-electron minus pseudo. The frozen core has a τ of
+its own. Its all-electron τ is built from the core orbitals a UPF file tabulates in its
+reconstruction section (`PP_GIPAW_CORE_ORBITALS`), which are used only if they reproduce
+the file's core density (they do to 4e-8, 6e-8 and 2e-6 for the Si, C and Cu datasets in
+`examples/`); the density alone does not give it, silicon's 1s2s2p core having 1.5 times
+the least τ its density allows. The pseudized core τ that goes with the pseudized core
+charge on the plane-wave grid is in no UPF file, so Q3 builds it: the dataset's pseudized
+core density times the core's kinetic energy per electron, continued smoothly from the
+radius where the two core densities meet. PAW leaves that choice free inside the sphere.
+A PAW file with a core and no core orbitals is refused for a functional that reads τ,
+with that reason, and runs every other functional as before. An ultrasoft dataset is
+refused as well: Q3 builds the augmentation of τ from a PAW dataset's partial waves and
+does not read the reconstruction orbitals an ultrasoft file may carry. So is a
+norm-conserving dataset with a core charge beside PAW ones, since its core charge comes
+with no τ of its own. Each refusal is the dataset's own sentence, given before the first
+solve. Forces are complete, the term of the pseudized core τ, which moves with its atom,
+included; there is no stress, as for every meta-GGA. It runs in the settings the
+norm-conserving case runs in: serial, with one rank per k-point pool and on Metal, where
+the energy and forces are the serial run's to 1e-13 Ry and 1e-14 Ry/bohr; with one or
+two spin channels, two ending at the unpolarized energy to 3e-12 Ry on diamond, which
+has no moment; and followed by a non-self-consistent pass, which finds the SCF's
+eigenvalues to 5e-7 Ry from its checkpoint.
+
+Quantum ESPRESSO does not combine a meta-GGA with PAW, so this is checked without it
+(`tests/validation/test_paw_meta_gga.py`, with the pools in
+`test_mpi_topology_invariance.py` and the GPU in `test_gpu_energy_parity.py`). On
+diamond with the PAW `C.upf`, the force on a displaced atom agrees with the derivative of
+the total energy to 3e-7 Ry/bohr, and the equilibrium lattice constant is 3.557 Å with
+r2SCAN and 3.569 Å with PBE, against 3.558 and 3.571 Å published for PAW datasets
+(Haxhijaj, Riemelmoser and Pasquarello, Phys. Rev. B 113, 104105 (2026)); the bulk moduli
+are 453 and 434 GPa against 451 and 433 GPa. For
+silicon the same comparison gives 5.437 and 5.469 Å against 5.447 and 5.472 Å, with the
+caveat that it is run at 22 Ry: above about 26 Ry the example silicon dataset's overlap
+operator is indefinite and an r2SCAN run on it does not converge
+([KNOWN-ISSUES.md](KNOWN-ISSUES.md)). The same norm-conserving comparison gives 3.555 and
+5.427 Å with r2SCAN, further from the published values, as expected of pseudopotentials
+generated with PBE whose core region a meta-GGA sees differently. What is still missing
+is in [TODOs.md](TODOs.md) §1.1.
 
 A model file is loaded by a **model runtime**, found by name, each behind its own opt-in
 build flag because each links a large library (§3.4):

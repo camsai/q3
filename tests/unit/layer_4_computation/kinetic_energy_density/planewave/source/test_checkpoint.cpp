@@ -34,6 +34,8 @@ TEST(CheckpointPlanewaveKineticEnergyDensitySource, HandsTheSavedPotentialToEver
     // Frozen: new orbitals, a new evaluation and a pushed derivative change nothing.
     checkpoint_source.orbitals_changed({{9.0, 9.0}});
     checkpoint_source.begin_evaluation();
+    // A frozen τ is stationary.
+    EXPECT_EQ(checkpoint_source.residual(), 0.0);
     checkpoint_source.add_derivative(0, {7.0, 7.0});
     EXPECT_EQ(checkpoint_source.values(0), (std::vector<Real>{1.0, 2.0}));
     checkpoint_source.hand_kinetic_potential_to(solver, 0);

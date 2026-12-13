@@ -5,6 +5,7 @@
 
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/factory.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/silicon_density_grid.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/von_weizsaecker.hpp"
 
 using namespace q3;
 
@@ -15,13 +16,15 @@ using namespace q3;
  */
 TEST(CreatePlanewaveExchangeCorrelationDensity, AddsACoreChargeOnlyWhenThereIsOne) {
     test_support::SiliconDensityGrid silicon(1);
+    const VonWeizsaeckerPlanewaveCoreKineticEnergyDensity core_kinetic_energy_density;
     const std::unique_ptr<PlanewaveExchangeCorrelationDensity> without_core =
         create_planewave_exchange_correlation_density(silicon.basis,
                                                       silicon.crystal,
                                                       silicon.valence_density,
                                                       1,
                                                       silicon.core_charge_density_g,
-                                                      silicon.core_charge_density_real);
+                                                      silicon.core_charge_density_real,
+                                                      core_kinetic_energy_density);
     EXPECT_EQ(&without_core->density(0), &silicon.valence_density[0]);
     std::vector<Real> kinetic_energy_density(silicon.valence_density[0].size(), 0.07);
     without_core->add_kinetic_energy_density_share(0, kinetic_energy_density);
@@ -34,7 +37,8 @@ TEST(CreatePlanewaveExchangeCorrelationDensity, AddsACoreChargeOnlyWhenThereIsOn
                                                       silicon.valence_density,
                                                       1,
                                                       silicon.core_charge_density_g,
-                                                      silicon.core_charge_density_real);
+                                                      silicon.core_charge_density_real,
+                                                      core_kinetic_energy_density);
     EXPECT_NE(&with_core->density(0), &silicon.valence_density[0]);
     EXPECT_EQ(&with_core->valence_density(0), &silicon.valence_density[0]);
     EXPECT_NEAR(with_core->density(0)[0], silicon.valence_density[0][0] + 0.002, 1e-15);

@@ -22,16 +22,24 @@
 #include "io/pseudopotential/upf_reader.hpp"
 #include "layer_0_core/execution/serial.hpp"
 #include "layer_3_representation/basis/planewave/pseudopotential/internal/projector_mapping_table.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/init.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/libxc.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/factory.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/init.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/pointwise.hpp"
 #include "layer_4_computation/paw/one_center/scf_terms.hpp"
 #include "utils/mixed_species_one_center_case.hpp"
 #include <gtest/gtest.h>
+#include <xc.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -140,7 +148,7 @@ TEST(PawScfTermsTest, DIsTheDerivativeOfTheOneCenterEnergyThroughTheDriver) {
     XC_LibXC functional{1, 9}; // LDA: Slater exchange + Perdew-Zunger correlation
 
     PawOneCenterTerms terms;
-    terms.build(crystal, set, functional);
+    terms.build(crystal, set, std::make_unique<PointwiseOneCenterAtomTerms>(functional));
     ASSERT_TRUE(terms.is_active());
 
     int number_of_channels = terms.number_of_channels(0);
@@ -260,17 +268,21 @@ struct OneCenterTermsSnapshot {
     }
 };
 
+/// Makes the run's atom terms afresh for every PawOneCenterTerms a test builds.
+using AtomTermsMaker = std::function<std::unique_ptr<OneCenterAtomTerms>()>;
+
 /**
  * The terms as each of `number_of_processes` simulated processes would hold
  * them, compared bit for bit against the single-process result.
  */
-void expect_division_over_processes_changes_nothing(int number_of_spins, int number_of_processes) {
+void expect_division_over_processes_changes_nothing(const AtomTermsMaker& make_atom_terms,
+                                                    int number_of_spins,
+                                                    int number_of_processes) {
     test_support::MixedSpeciesOneCenterCase mixed_case;
-    XC_LibXC functional{101, 130, number_of_spins}; // PBE, so the gradient path runs too
     int number_of_atoms = mixed_case.crystal.number_of_atoms();
 
     PawOneCenterTerms reference_terms;
-    reference_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    reference_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, make_atom_terms());
     auto occupancies = mixed_case.occupancies_by_spin(reference_terms, number_of_spins);
     auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
     int row_capacity = mixed_case.row_capacity(reference_terms);
@@ -283,7 +295,7 @@ void expect_division_over_processes_changes_nothing(int number_of_spins, int num
         CollectingProcessExecutionPolicy policy{process_index, number_of_processes, total};
         PawOneCenterTerms terms;
         terms.distribute_atoms_over(policy);
-        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, make_atom_terms());
         terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
         /**
          * A process alone holds only its own atoms: with more than one
@@ -297,7 +309,7 @@ void expect_division_over_processes_changes_nothing(int number_of_spins, int num
         DeliveringProcessExecutionPolicy policy{process_index, number_of_processes, total};
         PawOneCenterTerms terms;
         terms.distribute_atoms_over(policy);
-        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, make_atom_terms());
         terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
         auto combined = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
         EXPECT_EQ(combined.energy, reference.energy) << "process " << process_index;
@@ -305,6 +317,44 @@ void expect_division_over_processes_changes_nothing(int number_of_spins, int num
         EXPECT_EQ(combined.d_corrections, reference.d_corrections) << "process " << process_index;
     }
 }
+
+#ifdef _OPENMP
+/// The terms of `functional` with one thread and with several, compared bit for bit.
+void expect_thread_count_changes_nothing(const XCFunctional& functional, int number_of_spins) {
+    test_support::MixedSpeciesOneCenterCase mixed_case;
+    int number_of_atoms = mixed_case.crystal.number_of_atoms();
+    PawOneCenterTerms terms;
+    terms.build(mixed_case.crystal,
+                mixed_case.pseudopotential_set,
+                create_one_center_atom_terms(functional));
+    auto occupancies = mixed_case.occupancies_by_spin(terms, number_of_spins);
+    auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
+    int row_capacity = mixed_case.row_capacity(terms);
+
+    int threads_before = omp_get_max_threads();
+    omp_set_num_threads(1);
+    terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+    auto single_threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
+    for (int number_of_threads : {2, 5}) {
+        omp_set_num_threads(number_of_threads);
+        /**
+         * Repeated, because a race does not show on every pass: threads have
+         * to overlap inside the functional for it to corrupt anything.
+         */
+        for (int repeat = 0; repeat < 5; repeat++) {
+            terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
+            auto threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
+            EXPECT_EQ(threaded.energy, single_threaded.energy)
+                << functional.name() << ", " << number_of_threads << " threads";
+            EXPECT_EQ(threaded.branches, single_threaded.branches)
+                << functional.name() << ", " << number_of_threads << " threads";
+            EXPECT_EQ(threaded.d_corrections, single_threaded.d_corrections)
+                << functional.name() << ", " << number_of_threads << " threads";
+        }
+    }
+    omp_set_num_threads(threads_before);
+}
+#endif
 
 } // namespace
 
@@ -317,13 +367,38 @@ TEST(PawScfTermsTest, DividingTheAtomsOverProcessesLeavesEveryNumberBitIdentical
      * bit for bit across rank counts. Two and three processes split the five
      * atoms unevenly; seven leaves two processes with none.
      */
+    XC_LibXC functional{101, 130}; // PBE, so the gradient path runs too
     for (int number_of_processes : {1, 2, 3, 7})
-        expect_division_over_processes_changes_nothing(1, number_of_processes);
+        expect_division_over_processes_changes_nothing(
+            [&] { return std::make_unique<PointwiseOneCenterAtomTerms>(functional); },
+            1,
+            number_of_processes);
 }
 
 TEST(PawScfTermsTest, DividingTheAtomsOverProcessesIsExactForTwoSpinChannelsToo) {
+    XC_LibXC functional{101, 130, 2};
     for (int number_of_processes : {2, 5})
-        expect_division_over_processes_changes_nothing(2, number_of_processes);
+        expect_division_over_processes_changes_nothing(
+            [&] { return std::make_unique<PointwiseOneCenterAtomTerms>(functional); },
+            2,
+            number_of_processes);
+}
+
+TEST(PawScfTermsTest, DividingTheAtomsOverProcessesIsExactForAMetaGGA) {
+    /**
+     * The meta-GGA terms keep per-species state of their own beside the
+     * contexts; three species, dealt out unevenly, in one spin channel and in
+     * two.
+     */
+    for (int number_of_spins : {1, 2}) {
+        LibXCMetaGGAExchangeCorrelationFunctional r2scan(
+            XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN, number_of_spins, "r2scan");
+        for (int number_of_processes : {1, 3})
+            expect_division_over_processes_changes_nothing(
+                [&] { return create_one_center_atom_terms(r2scan); },
+                number_of_spins,
+                number_of_processes);
+    }
 }
 
 TEST(PawScfTermsTest, AnAtomOfANarrowerSpeciesKeepsItsOwnStrideInTheSharedRecord) {
@@ -336,7 +411,9 @@ TEST(PawScfTermsTest, AnAtomOfANarrowerSpeciesKeepsItsOwnStrideInTheSharedRecord
     test_support::MixedSpeciesOneCenterCase mixed_case;
     XC_LibXC functional{101, 130};
     PawOneCenterTerms mixed_terms;
-    mixed_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    mixed_terms.build(mixed_case.crystal,
+                      mixed_case.pseudopotential_set,
+                      std::make_unique<PointwiseOneCenterAtomTerms>(functional));
     auto occupancies = mixed_case.occupancies_by_spin(mixed_terms, 1);
     int row_capacity = mixed_case.row_capacity(mixed_terms);
     mixed_terms.update(mixed_case.crystal, occupancies[0], row_capacity);
@@ -356,7 +433,8 @@ TEST(PawScfTermsTest, AnAtomOfANarrowerSpeciesKeepsItsOwnStrideInTheSharedRecord
     PseudopotentialSet carbon_set;
     carbon_set.push_back(load_paw("C"));
     PawOneCenterTerms carbon_terms;
-    carbon_terms.build(carbon_crystal, carbon_set, functional);
+    carbon_terms.build(
+        carbon_crystal, carbon_set, std::make_unique<PointwiseOneCenterAtomTerms>(functional));
     Matrix<Real> carbon_occupancies;
     carbon_occupancies.assign(1, carbon_channels * carbon_channels, 0.0);
     for (int element = 0; element < carbon_channels * carbon_channels; element++)
@@ -378,35 +456,14 @@ TEST(PawScfTermsTest, TheThreadCountLeavesEveryNumberBitIdentical) {
     GTEST_SKIP() << "built without OpenMP: the atom loop has one thread to compare";
 #else
     for (int number_of_spins : {1, 2}) {
-        test_support::MixedSpeciesOneCenterCase mixed_case;
-        XC_LibXC functional{101, 130, number_of_spins};
-        int number_of_atoms = mixed_case.crystal.number_of_atoms();
-        PawOneCenterTerms terms;
-        terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
-        auto occupancies = mixed_case.occupancies_by_spin(terms, number_of_spins);
-        auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
-        int row_capacity = mixed_case.row_capacity(terms);
-
-        int threads_before = omp_get_max_threads();
-        omp_set_num_threads(1);
-        terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
-        auto single_threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
-        for (int number_of_threads : {2, 5}) {
-            omp_set_num_threads(number_of_threads);
-            /**
-             * Repeated, because a race does not show on every pass: threads
-             * have to overlap inside the functional for it to corrupt anything.
-             */
-            for (int repeat = 0; repeat < 5; repeat++) {
-                terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
-                auto threaded = OneCenterTermsSnapshot::of(terms, number_of_atoms, number_of_spins);
-                EXPECT_EQ(threaded.energy, single_threaded.energy) << number_of_threads;
-                EXPECT_EQ(threaded.branches, single_threaded.branches) << number_of_threads;
-                EXPECT_EQ(threaded.d_corrections, single_threaded.d_corrections)
-                    << number_of_threads;
-            }
+        // PBE through the pointwise terms, and r2SCAN through the meta-GGA ones.
+        XC_LibXC pbe{101, 130, number_of_spins};
+        LibXCMetaGGAExchangeCorrelationFunctional r2scan(
+            XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN, number_of_spins, "r2scan");
+        for (const XCFunctional* functional :
+             {static_cast<const XCFunctional*>(&pbe), static_cast<const XCFunctional*>(&r2scan)}) {
+            expect_thread_count_changes_nothing(*functional, number_of_spins);
         }
-        omp_set_num_threads(threads_before);
     }
 #endif
 }

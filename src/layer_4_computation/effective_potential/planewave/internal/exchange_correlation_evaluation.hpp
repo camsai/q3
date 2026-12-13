@@ -230,8 +230,10 @@ class PlanewaveExchangeCorrelationEvaluation : public ExchangeCorrelationEvaluat
     }
 
     /**
-     * ∂E/∂R_a pushed by the functional, Rydberg per bohr, one entry per atom.
-     * Absent for a functional of the density alone, which pushes none.
+     * ∂E/∂R_a pushed during the evaluation, Rydberg per bohr, one entry per
+     * atom: by a functional organised around atoms, or by the core's τ handed
+     * to a functional that reads τ. Absent when nothing pushed one, as for a
+     * functional of the density alone.
      */
     [[nodiscard]] const std::optional<std::vector<Vector3D>>& position_derivative() const {
         return position_derivative_;

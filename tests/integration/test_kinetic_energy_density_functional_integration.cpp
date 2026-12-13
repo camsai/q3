@@ -14,10 +14,15 @@
 #include "io/input/data.hpp"
 #include "io/input/parser/yaml.hpp"
 #include "io/output/results.hpp"
+#include "io/pseudopotential/upf_reader.hpp"
 #include "io/quantum_system/kohn_sham/planewave/checkpoint/q3.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/kinetic_test_functionals.hpp"
 #include "layer_4_computation/flavors/factory.hpp"
+#include "layer_4_computation/iterator/kohn_sham/factory.hpp"
+#include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/init.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/accumulator.hpp"
+#include "layer_4_computation/state/kohn_sham/planewave/norm_conserving/init.hpp"
+#include "layer_5_properties/forces/planewave/init.hpp"
 #include "utils/converged_silicon.hpp"
 #include "utils/temporary_path.hpp"
 
@@ -138,6 +143,8 @@ TEST(KineticEnergyDensityFunctionalIntegration, StrongPositionDependentKineticPo
         EXPECT_TRUE(std::isfinite(strong.scf_iterator->total_energy())) << "mesh " << mesh;
         RecordProperty("total_energy_mesh_" + std::to_string(mesh),
                        std::to_string(strong.scf_iterator->total_energy()));
+        RecordProperty("scf_iterations_mesh_" + std::to_string(mesh),
+                       std::to_string(strong.scf_iterator->scf_history().size()));
     }
 }
 
@@ -258,9 +265,10 @@ TEST(KineticEnergyDensityFunctionalIntegration,
 }
 
 /**
- * An ultrasoft run cannot build τ -- its augmentation part is missing -- and a
- * functional that reads it is refused, with that reason, at the first
- * evaluation of the functional: before the first solve.
+ * An ultrasoft run cannot build τ -- its augmentation part is made of partial
+ * waves, which an ultrasoft dataset does not tabulate -- and a functional that
+ * reads it is refused, with that reason, at the first evaluation of the
+ * functional: before the first solve.
  */
 TEST(KineticEnergyDensityFunctionalIntegration, AnUltrasoftRunRefusesAFunctionalOfTau) {
     register_kinetic_functionals();
@@ -276,8 +284,106 @@ TEST(KineticEnergyDensityFunctionalIntegration, AnUltrasoftRunRefusesAFunctional
         create_flavor("self_consistent_field")->run(input);
         FAIL() << "an ultrasoft run of a functional of tau must be refused";
     } catch (const std::runtime_error& refusal) {
-        EXPECT_NE(std::string(refusal.what()).find("norm-conserving pseudopotentials only"),
-                  std::string::npos)
+        EXPECT_NE(std::string(refusal.what()).find("is ultrasoft"), std::string::npos)
+            << refusal.what();
+        EXPECT_NE(std::string(refusal.what()).find("partial waves"), std::string::npos)
+            << refusal.what();
+        EXPECT_NE(std::string(refusal.what()).find("PAW or norm-conserving"), std::string::npos)
             << refusal.what();
     }
+}
+
+namespace {
+
+/**
+ * Two-atom silicon with a dataset that carries a core charge, converged with
+ * `functional`, its second atom `displacement` (a fraction of the first lattice
+ * vector) further from the diamond site than the 0.02 it already is: off the
+ * site, so that the atom feels a force.
+ */
+struct ConvergedSiliconWithCoreCharge {
+    PseudopotentialSet pseudopotentials;
+    Crystal crystal_structure;
+    KPointsGrid kpoint_grid;
+    std::unique_ptr<KohnShamSCFIterator> scf_iterator;
+
+    ConvergedSiliconWithCoreCharge(const std::string& functional, Real displacement) {
+        pseudopotentials.push_back(
+            UPFReader::read(std::string(EXAMPLES_DIR) + "/data/pseudopotentials/nc/Si.upf"));
+        crystal_structure.set_from_lattice_type(2, 10.263048);
+        crystal_structure.add_species(
+            AtomSpecies{"Si", 28.08, pseudopotentials[0].valence_charge, "Si.upf"});
+        crystal_structure.add_atom({0, {0.0, 0.0, 0.0}});
+        crystal_structure.add_atom({0, {0.27 + displacement, 0.25, 0.25}});
+        crystal_structure.compute_derived_quantities();
+        kpoint_grid.generate(2, 2, 2, 0, 0, 0);
+
+        KohnShamSCFIteratorConfig config;
+        config.crystal_structure = &crystal_structure;
+        config.number_of_spin_components = 1;
+        config.kpoint_grid = &kpoint_grid;
+        config.pseudopotential_set = &pseudopotentials;
+        config.wavefunction_energy_cutoff = 20.0;
+        config.convergence_threshold = 1.0e-12;
+        config.exchange_correlation_functional = functional;
+        scf_iterator = create_kohn_sham_iterator_from_config(config);
+        scf_iterator->run();
+    }
+
+    /// Where the second atom is, Cartesian in bohr.
+    [[nodiscard]] Vector3D moved_atom_position() const {
+        return crystal_structure.atomic_positions_bohr()[1];
+    }
+
+    /// The total force on the second atom, Rydberg per bohr, with no symmetrization.
+    [[nodiscard]] Vector3D force_on_moved_atom() const {
+        const NormConservingPlanewaveKohnShamSCFState scf_state =
+            dynamic_cast<const PlanewavePseudopotentialKohnShamSCFIterator&>(*scf_iterator)
+                .result();
+        return ForceCalculator::compute_forces(scf_state, "none", true).first[1];
+    }
+};
+
+} // namespace
+
+/**
+ * With a nonlinear core correction the core charge has a share of τ, the von
+ * Weizsäcker W[ρ_valence + ρ_core] − W[ρ_valence], and the force on an atom
+ * moves its core charge through the first term only. The total force of a
+ * converged run, with a functional of τ, is the derivative of its total energy
+ * along the line the atom is moved on; contracted with V_xc, which also holds
+ * the slopes of −W[ρ_valence], the core-correction force was not, by
+ * 8.5e-3 Ry/bohr here.
+ *
+ * The functional is the one with a uniform v_τ, whose force agrees with the
+ * energy to a few 1e-6 Ry/bohr. With the density coupling
+ * (pz_plus_coupled_kinetic) v_τ follows the core charge and the same
+ * comparison is left 8e-5 Ry/bohr apart (4.2e-2 before the core-charge
+ * potential), which KNOWN-ISSUES.md records as open.
+ */
+TEST(KineticEnergyDensityFunctionalIntegration, ForceWithACoreChargeIsTheEnergysDerivative) {
+    register_kinetic_functionals();
+    const std::string functional = "pz_plus_kinetic:0.3";
+    const Real step = 0.0005;
+
+    const ConvergedSiliconWithCoreCharge at_rest(functional, 0.0);
+    const ConvergedSiliconWithCoreCharge raised(functional, step);
+    const ConvergedSiliconWithCoreCharge lowered(functional, -step);
+    ASSERT_TRUE(at_rest.scf_iterator->is_converged());
+    ASSERT_TRUE(raised.scf_iterator->is_converged());
+    ASSERT_TRUE(lowered.scf_iterator->is_converged());
+
+    const Vector3D path = raised.moved_atom_position() - lowered.moved_atom_position();
+    const Real path_length = std::sqrt(path.x * path.x + path.y * path.y + path.z * path.z);
+    const Real finite_difference_force =
+        -(raised.scf_iterator->total_energy() - lowered.scf_iterator->total_energy()) / path_length;
+    const Vector3D force = at_rest.force_on_moved_atom();
+    const Real force_along_path =
+        (force.x * path.x + force.y * path.y + force.z * path.z) / path_length;
+
+    // In mRy/bohr, so that the six decimals recorded resolve the difference.
+    RecordProperty("finite_difference_force", std::to_string(finite_difference_force * 1.0e3));
+    RecordProperty("force_along_path", std::to_string(force_along_path * 1.0e3));
+    ASSERT_GT(std::abs(finite_difference_force), 1.0e-2);
+    EXPECT_NEAR(force_along_path, finite_difference_force, 1.0e-5);
 }

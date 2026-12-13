@@ -39,6 +39,7 @@
 
 #include <vector>
 
+#include "layer_0_core/math/differentiation/index_space.hpp"
 #include "layer_0_core/types/init.hpp"
 #include "layer_4_computation/paw/one_center/densities.hpp"
 #include "layer_4_computation/paw/one_center/energy.hpp"
@@ -136,7 +137,7 @@ inline std::vector<Real> compute_one_center_d_matrix(const PawPseudopotential& p
                                                       all_electron_second[point] /
                                                       (radius * radius);
                     }
-                    all_electron_channel_derivative = radial_derivative(
+                    all_electron_channel_derivative = derivative_in_index_space(
                         all_electron_channel, pseudopotential.radial_grid_derivative, mesh_size);
                     for (int point = 0; point < mesh_size; point++) {
                         Real radius = pseudopotential.radial_grid[point];
@@ -172,7 +173,7 @@ inline std::vector<Real> compute_one_center_d_matrix(const PawPseudopotential& p
                             pseudo_value += (*augmentation)[point];
                         pseudo_channel[point] = angular * pseudo_value / (radius * radius);
                     }
-                    pseudo_channel_derivative = radial_derivative(
+                    pseudo_channel_derivative = derivative_in_index_space(
                         pseudo_channel, pseudopotential.radial_grid_derivative, mesh_size);
                     for (int point = 0; point < mesh_size; point++) {
                         Real radius = pseudopotential.radial_grid[point];

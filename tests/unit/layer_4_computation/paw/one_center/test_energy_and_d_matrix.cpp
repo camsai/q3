@@ -22,9 +22,12 @@
  */
 
 #include "io/pseudopotential/upf_reader.hpp"
+#include "layer_0_core/math/differentiation/index_space.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
 #include "layer_4_computation/paw/one_center/d_matrix.hpp"
 #include "layer_4_computation/paw/one_center/energy.hpp"
+#include "layer_4_computation/paw/one_center/radial_poisson.hpp"
+#include "utils/paw_dataset.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -321,39 +324,6 @@ struct GradientFixture {
 
 } // namespace
 
-TEST(OneCenterGradientTest, RadialDerivativeIsFourthOrderOnALogGrid) {
-    /**
-     * The stencil differentiates in index space, which is what keeps it valid
-     * for the r^γ behaviour scalar-relativistic partial waves show near the
-     * origin. Asserting the order rather than a tolerance is what distinguishes
-     * a correct stencil from a merely plausible one.
-     */
-    auto worst_error_at = [](int points) {
-        Real first_radius = 1e-4;
-        Real last_radius = 20.0;
-        Real spacing = std::log(last_radius / first_radius) / (points - 1);
-        std::vector<Real> radius(points);
-        std::vector<Real> measure(points);
-        std::vector<Real> values(points);
-        for (int index = 0; index < points; index++) {
-            radius[index] = first_radius * std::exp(spacing * index);
-            measure[index] = radius[index] * spacing;
-            values[index] = std::exp(-0.7 * radius[index]) * radius[index];
-        }
-        auto derivative = radial_derivative(values, measure, points);
-        Real worst = 0.0;
-        for (int index = 0; index < points; index++) {
-            Real expected = std::exp(-0.7 * radius[index]) * (1.0 - 0.7 * radius[index]);
-            worst = std::max(worst, std::abs(derivative[index] - expected));
-        }
-        return worst;
-    };
-    Real coarse = worst_error_at(401);
-    Real fine = worst_error_at(801);
-    EXPECT_LT(coarse, 1e-5);
-    EXPECT_GT(coarse / fine, 8.0) << "coarse " << coarse << " fine " << fine;
-}
-
 TEST(OneCenterGradientTest, DifferentiatesTheDatasetsOwnPartialWaves) {
     /**
      * The plan's specific warning: validate the endpoint scheme on real
@@ -368,7 +338,8 @@ TEST(OneCenterGradientTest, DifferentiatesTheDatasetsOwnPartialWaves) {
     const auto& paw = dynamic_cast<const PawPseudopotential&>(*pseudopotential);
     for (int channel = 0; channel < paw.number_of_projectors; channel++) {
         const auto& wave = paw.partial_waves_all_electron[channel].radial_values;
-        auto derivative = radial_derivative(wave, paw.radial_grid_derivative, paw.mesh_size);
+        auto derivative =
+            derivative_in_index_space(wave, paw.radial_grid_derivative, paw.mesh_size);
         auto recovered = cumulative_integral(derivative, paw.radial_grid_derivative, paw.mesh_size);
 
         Real scale = 0.0;
@@ -409,8 +380,8 @@ TEST(OneCenterGradientTest, GradientIsConsistentWithFiniteDifferences) {
     }
     std::vector<std::vector<Real>> channel_derivatives(number_of_lm);
     for (int lm = 0; lm < number_of_lm; lm++)
-        channel_derivatives[lm] =
-            radial_derivative(channel_values[lm], fixture.paw->radial_grid_derivative, mesh_size);
+        channel_derivatives[lm] = derivative_in_index_space(
+            channel_values[lm], fixture.paw->radial_grid_derivative, mesh_size);
 
     // Radial component at a mid-grid point, against a direct difference of n.
     int probe = mesh_size / 2;
@@ -653,4 +624,50 @@ TEST(OneCenterEnergySpinTest, EvenlySplitOccupanciesReproduceTheGradientCorrecte
         }
         (void)unpolarized_energy;
     }
+}
+
+TEST(OneCenterEnergyPieces, HartreeOfABranchIsTheRadialSolveOfEveryChannel) {
+    const auto carbon = test_support::load_paw_dataset("C");
+    const int mesh_size = carbon->mesh_size;
+    // u_lm = r² ρ_lm of two channels: a Gaussian in L = 0 and a smaller one in the first L = 1.
+    std::vector<std::vector<Real>> channels(4, std::vector<Real>(mesh_size, 0.0));
+    for (int point = 0; point < mesh_size; point++) {
+        const Real radius = carbon->radial_grid[point];
+        channels[0][point] = radius * radius * std::exp(-radius * radius);
+        channels[1][point] = 0.3 * radius * radius * radius * std::exp(-radius * radius);
+    }
+    std::vector<std::vector<Real>> hartree_potential;
+    const Real energy = solve_one_center_hartree(*carbon, channels, hartree_potential);
+
+    ASSERT_EQ(hartree_potential.size(), channels.size());
+    std::vector<std::vector<Real>> expected(channels.size());
+    for (int lm = 0; lm < 4; lm++) {
+        solve_radial_hartree(angular_momentum_of_lm(lm),
+                             carbon->radial_grid,
+                             carbon->radial_grid_derivative,
+                             channels[lm],
+                             mesh_size,
+                             expected[lm]);
+        EXPECT_EQ(hartree_potential[lm], expected[lm]) << lm;
+    }
+    EXPECT_DOUBLE_EQ(
+        energy,
+        radial_hartree_energy(expected, channels, carbon->radial_grid_derivative, mesh_size));
+    EXPECT_GT(energy, 0.0);
+}
+
+TEST(OneCenterEnergyPieces, SpinChannelsAreSummedPointByPoint) {
+    const std::vector<std::vector<Real>> up{{1.0, 2.0}, {3.0, 4.0}};
+    const std::vector<std::vector<Real>> down{{0.5, 0.25}, {-3.0, 1.0}};
+    const std::vector<std::vector<Real>> expected{{1.5, 2.25}, {0.0, 5.0}};
+    EXPECT_EQ(sum_over_spin_channels({&up, &down}), expected);
+    // One channel is the total itself.
+    EXPECT_EQ(sum_over_spin_channels({&up}), up);
+}
+
+TEST(OneCenterEnergyPieces, PotentialsAreAddedChannelByChannel) {
+    const std::vector<std::vector<Real>> hartree{{1.0, 2.0, 3.0}, {0.0, -1.0, 0.5}};
+    const std::vector<std::vector<Real>> exchange_correlation{{-0.5, 0.5, 1.0}, {2.0, 1.0, 0.5}};
+    const std::vector<std::vector<Real>> expected{{0.5, 2.5, 4.0}, {2.0, 0.0, 1.0}};
+    EXPECT_EQ(add_potentials(hartree, exchange_correlation, 3), expected);
 }

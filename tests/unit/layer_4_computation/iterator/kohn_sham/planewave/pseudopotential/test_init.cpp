@@ -18,6 +18,7 @@
 #include "layer_1_structure/reciprocal_space/kpoints_grid.hpp"
 #include "layer_3_representation/pseudopotential/planewave/kleinman_bylander_projector_set.hpp"
 #include "layer_3_representation/pseudopotential/planewave/kleinman_bylander_projector_set_store.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/nonlocal/machine_learned/internal/kinetic_test_functionals.hpp"
 #include "layer_4_computation/effective_potential/internal/hubbard/hubbard.hpp"
 #include "layer_4_computation/iterator/kohn_sham/factory.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/init.hpp"
@@ -371,4 +372,91 @@ TEST(PlanewavePseudopotentialKohnShamSCFIterator,
                 << "D(" << row << ", " << column << ")";
         }
     }
+}
+
+namespace {
+
+/**
+ * The iterator with the pieces of its convergence test a unit test has to
+ * reach: the density residual it is about to judge, the report that the
+ * orbitals changed, and the verdict.
+ */
+class ConvergenceExposingIterator : public PlanewavePseudopotentialKohnShamSCFIterator {
+  public:
+    using PlanewavePseudopotentialKohnShamSCFIterator::PlanewavePseudopotentialKohnShamSCFIterator;
+
+    /// Pretend the density residual of the last iteration was `density_residual`.
+    void set_density_residual(Real density_residual) {
+        density_residual_ = density_residual;
+    }
+
+    /// Report the orbitals as they are once more, as a diagonalization that changed nothing would.
+    void report_unchanged_orbitals() {
+        orbitals_changed();
+    }
+
+    /// The iterator's own verdict on the iteration it just finished.
+    [[nodiscard]] bool converged_this_iteration() const {
+        return is_iteration_converged();
+    }
+};
+
+/// Two-atom silicon after `iterations` SCF iterations with `functional`, far from converged.
+struct UnconvergedSilicon {
+    PseudopotentialSet pseudopotential_set;
+    Crystal crystal_structure;
+    KPointsGrid kpoint_grid;
+    std::unique_ptr<ConvergenceExposingIterator> iterator;
+
+    UnconvergedSilicon(const std::string& functional, int iterations) {
+        build_two_atom_silicon("Si.pz-vbc.UPF", pseudopotential_set, crystal_structure);
+        kpoint_grid.generate(2, 2, 2, 1, 1, 1);
+
+        KohnShamSCFIteratorConfig config;
+        config.crystal_structure = &crystal_structure;
+        config.number_of_spin_components = 1;
+        config.kpoint_grid = &kpoint_grid;
+        config.pseudopotential_set = &pseudopotential_set;
+        config.wavefunction_energy_cutoff = 16.0;
+        config.maximum_iterations = iterations;
+        config.convergence_threshold = 1.0e-9;
+        config.exchange_correlation_functional = functional;
+        iterator = std::make_unique<ConvergenceExposingIterator>(config);
+        iterator->run();
+    }
+};
+
+} // namespace
+
+/**
+ * A functional that reads the kinetic energy density τ is not converged by a
+ * small density residual alone: τ is not mixed, v_τ lags it by a
+ * diagonalization, and after three iterations τ is still moving. Only once the
+ * orbitals are reported unchanged, so that τ is stationary too, does the same
+ * density residual mean convergence.
+ */
+TEST(PlanewavePseudopotentialKohnShamSCFIterator,
+     ASmallDensityResidualDoesNotConvergeAMovingKineticEnergyDensity) {
+    test_support::register_kinetic_functionals();
+    UnconvergedSilicon silicon("pz_plus_coupled_kinetic:0.3", 3);
+    ASSERT_FALSE(silicon.iterator->is_converged());
+
+    silicon.iterator->set_density_residual(0.0);
+    EXPECT_FALSE(silicon.iterator->converged_this_iteration());
+
+    silicon.iterator->report_unchanged_orbitals();
+    EXPECT_TRUE(silicon.iterator->converged_this_iteration());
+}
+
+/**
+ * A functional that does not read τ has no such term: the density residual
+ * decides, as it did before τ existed.
+ */
+TEST(PlanewavePseudopotentialKohnShamSCFIterator,
+     TheDensityResidualAloneConvergesAFunctionalOfTheDensity) {
+    UnconvergedSilicon silicon("pz", 3);
+    ASSERT_FALSE(silicon.iterator->is_converged());
+
+    silicon.iterator->set_density_residual(0.0);
+    EXPECT_TRUE(silicon.iterator->converged_this_iteration());
 }

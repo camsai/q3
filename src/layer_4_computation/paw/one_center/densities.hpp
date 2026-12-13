@@ -35,6 +35,7 @@
  * appear, which is what lets the gate below run without an SCF.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -120,12 +121,17 @@ struct OneCenterDensities {
     int mesh_size{};
 };
 
-/// Number of lm channels a density needs: products of two l_max harmonics.
-inline int density_lm_count(const PawPseudopotential& pseudopotential) {
+/// The largest angular momentum l_max of a dataset's partial waves.
+inline int maximum_partial_wave_angular_momentum(const PawPseudopotential& pseudopotential) {
     int maximum = 0;
     for (const auto& wave : pseudopotential.partial_waves_pseudo)
         maximum = std::max(maximum, wave.angular_momentum);
-    int product_degree = 2 * maximum;
+    return maximum;
+}
+
+/// Number of lm channels a density needs: products of two l_max harmonics.
+inline int density_lm_count(const PawPseudopotential& pseudopotential) {
+    int product_degree = 2 * maximum_partial_wave_angular_momentum(pseudopotential);
     return (product_degree + 1) * (product_degree + 1);
 }
 

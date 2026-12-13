@@ -4,9 +4,14 @@
  * RefusingPlanewaveKineticEnergyDensitySource — the τ source of a run
  * that cannot serve a functional that reads τ, saying why.
  *
- * What a functional that reads τ is offered where τ cannot be had: the
- * ultrasoft and PAW iterators, whose τ lacks the augmentation part, and a
- * non-self-consistent pass whose checkpoint carries no v_τ. A functional that
+ * What a functional that reads τ is offered where τ cannot be had, for the
+ * first reason a dataset of the run gives
+ * (Pseudopotential::kinetic_energy_density_refusal()) or the checkpoint does:
+ * an ultrasoft dataset, whose τ would lack the augmentation part (alone, or
+ * beside PAW datasets, whose τ has it); a PAW dataset whose core τ cannot be
+ * built; a norm-conserving dataset with a core charge beside PAW or ultrasoft
+ * ones, since that charge comes with no τ of its own; and a non-self-consistent
+ * pass whose checkpoint carries no v_τ. A functional that
  * does not read τ never sees it (it gets the null source instead), so it costs
  * such a run nothing. One that does is stopped by its first use -- the first
  * evaluation of the functional, or giving v_τ to the first solve --
@@ -45,6 +50,11 @@ class RefusingPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
     /// Refused.
     void
     orbitals_changed(const std::vector<std::vector<Real>>& /*orbital_density_by_spin*/) override {
+        throw std::runtime_error(reason_);
+    }
+
+    /// Refused.
+    [[nodiscard]] Real residual() const override {
         throw std::runtime_error(reason_);
     }
 

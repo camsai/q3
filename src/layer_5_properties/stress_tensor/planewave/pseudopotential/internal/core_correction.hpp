@@ -43,10 +43,23 @@ class CoreCorrectionStressTensorCalculator {
         , structure_factor_calculator_(structure_factor_calculator)
         , result_(result) {}
 
+    /**
+     * Fill the core-correction term of the result: the strain derivative of
+     * ∫ V(r) ρ_core(r), with V = ∂E_xc/∂ρ_core, the potential a strained core
+     * charge feels at a fixed valence density. It is V_xc itself unless the
+     * functional reads the kinetic energy density (EffectivePotentialResult).
+     */
     void compute() {
-        const auto& exchange_correlation_potential_g = scf_state_.exchange_correlation_potential_g;
+        const auto& core_charge_exchange_correlation_potential_g =
+            scf_state_.core_charge_exchange_correlation_potential_g;
 
-        if (exchange_correlation_potential_g.empty())
+        /**
+         * Last resort: a state that no evaluation of the functional filled has no
+         * potential to contract the core charge with (one assembled by hand, or
+         * restored for an export), and the term is left at zero rather than read
+         * past an empty array. A self-consistent run always fills it.
+         */
+        if (core_charge_exchange_correlation_potential_g.empty())
             return;
 
         bool has_any_core_correction = false;
@@ -85,10 +98,11 @@ class CoreCorrectionStressTensorCalculator {
                 Real core_charge_density_g_zero =
                     pseudopotential_basis_.interpolate_core_charge_density(species_index, 0.0) /
                     crystal_structure_.cell_volume();
-                stress_diagonal_contribution += (std::conj(exchange_correlation_potential_g[0]) *
-                                                 Complex(structure_factor_zero, 0.0))
-                                                    .real() *
-                                                core_charge_density_g_zero;
+                stress_diagonal_contribution +=
+                    (std::conj(core_charge_exchange_correlation_potential_g[0]) *
+                     Complex(structure_factor_zero, 0.0))
+                        .real() *
+                    core_charge_density_g_zero;
             }
         }
 
@@ -148,7 +162,8 @@ class CoreCorrectionStressTensorCalculator {
                                              crystal_structure_.cell_volume();
                 stress_diagonal_contribution +=
                     reciprocal_space_multiplicity *
-                    (std::conj(exchange_correlation_potential_g[g_vector_index]) * structure_factor)
+                    (std::conj(core_charge_exchange_correlation_potential_g[g_vector_index]) *
+                     structure_factor)
                         .real() *
                     core_charge_density_g;
 
@@ -163,7 +178,8 @@ class CoreCorrectionStressTensorCalculator {
 
                 Real stress_radial_contribution =
                     reciprocal_space_multiplicity *
-                    (std::conj(exchange_correlation_potential_g[g_vector_index]) * structure_factor)
+                    (std::conj(core_charge_exchange_correlation_potential_g[g_vector_index]) *
+                     structure_factor)
                         .real() *
                     derivative_core_charge_density_dq *
                     crystal_structure_.two_pi_over_lattice_parameter_squared() / g_vector_magnitude;

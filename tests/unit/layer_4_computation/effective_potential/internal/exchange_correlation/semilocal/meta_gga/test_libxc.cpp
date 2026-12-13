@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <xc_funcs.h>
 
@@ -283,7 +284,175 @@ std::string refusal_of(const std::string& name) {
     return {};
 }
 
+/// The fields in the layout PointwiseMetaGGAExchangeCorrelation::compute() reads.
+struct PointArrays {
+    std::vector<Real> density;
+    std::vector<Real> gradient_products;
+    std::vector<Real> kinetic_energy_density;
+};
+
+/// The index pairs (a, b), a ≤ b, of the gradient products, in the pointwise layout's order.
+std::vector<std::pair<std::size_t, std::size_t>> gradient_pairs(std::size_t channels) {
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    for (std::size_t first = 0; first < channels; ++first)
+        for (std::size_t second = first; second < channels; ++second)
+            pairs.emplace_back(first, second);
+    return pairs;
+}
+
+PointArrays point_arrays_of(const MetaGGAFields& fields) {
+    const std::size_t channels = fields.density.size();
+    const std::size_t points = fields.density[0].size();
+    const std::vector<std::pair<std::size_t, std::size_t>> pairs = gradient_pairs(channels);
+    PointArrays arrays;
+    arrays.density.resize(points * channels);
+    arrays.kinetic_energy_density.resize(points * channels);
+    arrays.gradient_products.resize(points * pairs.size());
+    for (std::size_t point = 0; point < points; ++point) {
+        for (std::size_t spin = 0; spin < channels; ++spin) {
+            arrays.density[point * channels + spin] = fields.density[spin][point];
+            arrays.kinetic_energy_density[point * channels + spin] =
+                fields.kinetic_energy_density[spin][point];
+        }
+        for (std::size_t pair = 0; pair < pairs.size(); ++pair) {
+            const ExchangeCorrelationEvaluationVectorField& first =
+                fields.gradient[pairs[pair].first];
+            const ExchangeCorrelationEvaluationVectorField& second =
+                fields.gradient[pairs[pair].second];
+            arrays.gradient_products[point * pairs.size() + pair] =
+                first.x[point] * second.x[point] + first.y[point] * second.y[point] +
+                first.z[point] * second.z[point];
+        }
+    }
+    return arrays;
+}
+
+/// What compute() writes.
+struct PointResults {
+    std::vector<Real> energy_density;
+    std::vector<Real> density_derivative;
+    std::vector<Real> gradient_product_derivative;
+    std::vector<Real> kinetic_energy_density_derivative;
+};
+
+PointResults computed(const PointwiseMetaGGAExchangeCorrelation& functional,
+                      const PointArrays& arrays) {
+    PointResults results;
+    functional.compute(arrays.density,
+                       arrays.gradient_products,
+                       arrays.kinetic_energy_density,
+                       results.energy_density,
+                       results.density_derivative,
+                       results.gradient_product_derivative,
+                       results.kinetic_energy_density_derivative);
+    return results;
+}
+
 } // namespace
+
+/**
+ * compute() is evaluate() on points of a consumer's own: the same energy, and
+ * the same derivatives, the gradient ones in the form each takes (∂e/∂σ_ab
+ * against ∂e/∂∇ρ_σ = Σ_pairs ∂e/∂σ_ab (δ_aσ ∇ρ_b + δ_bσ ∇ρ_a)). The energy
+ * and the derivatives are checked apart, so a scale error that both shared
+ * would show, which a derivative against its own energy cannot.
+ */
+TEST(LibXCMetaGGAExchangeCorrelationFunctional, ComputeIsEvaluateOnPointsOfItsOwnInBothSpinModes) {
+    struct LibXCPair {
+        int exchange;
+        int correlation;
+        const char* name;
+    };
+    for (const LibXCPair& ids : {LibXCPair{XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN, "r2scan"},
+                                 LibXCPair{XC_MGGA_X_TPSS, XC_MGGA_C_TPSS, "tpss"}}) {
+        for (int spin_components : {1, 2}) {
+            const LibXCMetaGGAExchangeCorrelationFunctional functional(
+                ids.exchange, ids.correlation, spin_components, ids.name);
+            const MetaGGAFields fields = sample_fields(spin_components);
+            InMemoryMetaGGAEvaluation evaluation(fields);
+            const Real energy = functional.evaluate(evaluation);
+            const PointResults results = computed(functional, point_arrays_of(fields));
+
+            const std::size_t channels = static_cast<std::size_t>(spin_components);
+            const std::size_t points = fields.density[0].size();
+            const std::vector<std::pair<std::size_t, std::size_t>> pairs = gradient_pairs(channels);
+            ASSERT_EQ(results.energy_density.size(), points);
+            ASSERT_EQ(results.gradient_product_derivative.size(), points * pairs.size());
+            // One cubic bohr per point in the evaluation: its energy is the sum of e.
+            Real summed = 0.0;
+            for (Real value : results.energy_density)
+                summed += value;
+            EXPECT_NEAR(summed, energy, 1e-13 * std::abs(energy)) << ids.name;
+            for (std::size_t point = 0; point < points; ++point) {
+                for (std::size_t spin = 0; spin < channels; ++spin) {
+                    EXPECT_DOUBLE_EQ(results.density_derivative[point * channels + spin],
+                                     evaluation.density_derivative[spin][point])
+                        << ids.name << ", point " << point << ", channel " << spin;
+                    EXPECT_DOUBLE_EQ(
+                        results.kinetic_energy_density_derivative[point * channels + spin],
+                        evaluation.kinetic_energy_density_derivative[spin][point])
+                        << ids.name << ", point " << point << ", channel " << spin;
+                }
+                std::vector<Vector3D> expected(channels, Vector3D(0.0, 0.0, 0.0));
+                for (std::size_t pair = 0; pair < pairs.size(); ++pair) {
+                    const Real weight =
+                        results.gradient_product_derivative[point * pairs.size() + pair];
+                    const std::size_t first = pairs[pair].first;
+                    const std::size_t second = pairs[pair].second;
+                    expected[first] += Vector3D(fields.gradient[second].x[point],
+                                                fields.gradient[second].y[point],
+                                                fields.gradient[second].z[point]) *
+                                       weight;
+                    expected[second] += Vector3D(fields.gradient[first].x[point],
+                                                 fields.gradient[first].y[point],
+                                                 fields.gradient[first].z[point]) *
+                                        weight;
+                }
+                for (std::size_t spin = 0; spin < channels; ++spin) {
+                    const ExchangeCorrelationEvaluationVectorField& pushed =
+                        evaluation.gradient_derivative[spin];
+                    EXPECT_NEAR(pushed.x[point], expected[spin][0], 1e-14) << ids.name;
+                    EXPECT_NEAR(pushed.y[point], expected[spin][1], 1e-14) << ids.name;
+                    EXPECT_NEAR(pushed.z[point], expected[spin][2], 1e-14) << ids.name;
+                }
+            }
+        }
+    }
+}
+
+TEST(LibXCMetaGGAExchangeCorrelationFunctional, ComputeRefusesPointArraysThatDoNotAgree) {
+    const LibXCMetaGGAExchangeCorrelationFunctional functional(
+        XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN, 2, "r2scan");
+    PointArrays arrays = point_arrays_of(sample_fields(2));
+    arrays.gradient_products.pop_back();
+    EXPECT_THROW((void)computed(functional, arrays), std::invalid_argument);
+    arrays = point_arrays_of(sample_fields(2));
+    arrays.kinetic_energy_density.pop_back();
+    arrays.kinetic_energy_density.pop_back();
+    EXPECT_THROW((void)computed(functional, arrays), std::invalid_argument);
+}
+
+TEST(LibXCMetaGGAExchangeCorrelationFunctional, ComputeTakesANegativeDensityAsZero) {
+    // As on the plane-wave grid, where a density near zero can dip below it.
+    const LibXCMetaGGAExchangeCorrelationFunctional functional(
+        XC_MGGA_X_R2SCAN, XC_MGGA_C_R2SCAN, 1, "r2scan");
+    PointArrays negative = point_arrays_of(sample_fields(1));
+    PointArrays zero = negative;
+    negative.density[2] = -0.05;
+    zero.density[2] = 0.0;
+    const PointResults from_negative = computed(functional, negative);
+    const PointResults from_zero = computed(functional, zero);
+    EXPECT_EQ(from_negative.energy_density, from_zero.energy_density);
+    EXPECT_EQ(from_negative.density_derivative, from_zero.density_derivative);
+    EXPECT_EQ(from_negative.gradient_product_derivative, from_zero.gradient_product_derivative);
+    EXPECT_EQ(from_negative.kinetic_energy_density_derivative,
+              from_zero.kinetic_energy_density_derivative);
+    // Below the density threshold the point adds nothing at all.
+    EXPECT_EQ(from_negative.energy_density[2], 0.0);
+    EXPECT_EQ(from_negative.density_derivative[2], 0.0);
+    EXPECT_EQ(from_negative.kinetic_energy_density_derivative[2], 0.0);
+    EXPECT_NE(from_negative.energy_density[1], 0.0);
+}
 
 TEST(LibXCMetaGGAExchangeCorrelationFunctional, DerivativesMatchTheEnergyUnpolarized) {
     for (const std::string name : {"r2scan", "scan", "tpss"}) {

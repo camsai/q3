@@ -14,13 +14,21 @@
  * chosen by create_planewave_exchange_correlation_density():
  *
  *   ValencePlanewaveExchangeCorrelationDensity        the valence density itself
- *   CoreCorrectedPlanewaveExchangeCorrelationDensity  the valence density plus the core
- *                                                     charge of a nonlinear core correction
+ *   CoreCorrectedPlanewaveExchangeCorrelationDensity  the valence density plus the
+ *                                                     datasets' core charge
  *
  * The kinetic energy density a functional reads belongs to the density it
  * reads, so the variant also says what τ the density beyond the valence
  * carries, and pushes what a derivative with respect to τ implies through it.
- * The valence density carries none, and its variant does nothing for it.
+ * The valence density carries none, and its variant does nothing for it; the
+ * core-corrected one asks the PlanewaveCoreKineticEnergyDensity it was given.
+ *
+ * That share makes the potential the valence density feels and the one the
+ * charge beyond it feels two different things, when the share depends on the
+ * valence density in a way the other charge does not repeat. The variant keeps
+ * the difference and gives the second potential, core_charge_potential_g(),
+ * which the force and stress of a nonlinear core correction contract the core
+ * charge with.
  */
 
 #include <complex>
@@ -68,6 +76,17 @@ class PlanewaveExchangeCorrelationDensity {
     push_kinetic_energy_density_share_derivative(int spin_index,
                                                  const std::vector<Real>& derivative,
                                                  ExchangeCorrelationEvaluation& evaluation) = 0;
+
+    /**
+     * ∂E_xc/∂ρ_core in reciprocal space, averaged over spin, by global G-vector
+     * index: the potential a change of the charge beyond the valence feels, with
+     * the valence density and the orbitals' τ held fixed.
+     * `exchange_correlation_potential_g` is the spin-averaged V_xc of the
+     * evaluation this density served, ∂E_xc/∂ρ_valence, which it is equal to
+     * unless a derivative with respect to τ was pushed through a share of τ.
+     */
+    [[nodiscard]] virtual std::vector<Complex>
+    core_charge_potential_g(const std::vector<Complex>& exchange_correlation_potential_g) const = 0;
 };
 
 } // namespace q3

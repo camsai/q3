@@ -23,6 +23,12 @@ on:
     paths: *runtime_paths
   workflow_dispatch:
 
+concurrency:
+  # A newer push to the same pull request supersedes the run in flight; every
+  # push to main is still built to the end, as in ci.yml.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   model-runtimes:
     runs-on: ubuntu-24.04

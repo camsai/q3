@@ -1,0 +1,39 @@
+# Diamond with a PAW dataset and the r2SCAN meta-GGA.
+#
+# A meta-GGA reads the kinetic energy density. With a PAW dataset its augmentation
+# is built on each atom's radial grid from the dataset's partial waves, and the
+# frozen core's from the core orbitals the dataset tabulates. The functional is
+# named here because the dataset was generated with PBE and a run uses the
+# dataset's functional unless told otherwise. No stress is computed for a meta-GGA.
+material: ../data/materials/diamond.json
+model:
+  type: dft
+  subtype: meta-gga
+  functional: r2scan
+method:
+  type: pseudopotential
+  subtype: paw
+  cutoffs:
+    wavefunction: 60.0
+    density: 480.0
+  pseudopotentials:
+    C: ../data/pseudopotentials/paw/C.upf
+  scf:
+    convergence_threshold: 1.0e-08
+    max_iterations: 200
+    mixing:
+      mode: broyden
+      beta: 0.3
+    kgrid:
+      dimensions:
+        - 4
+        - 4
+        - 4
+      shifts:
+        - 0
+        - 0
+        - 0
+control:
+  calculation: scf
+  outdir: ./output
+  prefix: c_paw_r2scan

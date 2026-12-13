@@ -113,20 +113,75 @@ inline std::string xml_attribute(const std::string& text, const std::string& att
 }
 
 /**
- * Build the error a malformed required attribute produces.
+ * The value of the attribute named exactly `attribute_name` in the opening tag
+ * `tag_text` (name="value" or name='value', blanks allowed around the '='), or
+ * an empty string when the tag has none.
+ *
+ * The name has to stand on its own, after a blank and before the '=', which
+ * xml_attribute() does not ask: there "l" is found inside "label" and "n"
+ * inside "columns", and a tag that holds both is misread.
+ */
+inline std::string xml_attribute_named_exactly(const std::string& tag_text,
+                                               const std::string& attribute_name) {
+    const std::string blanks = " \t\r\n";
+    for (std::size_t position = tag_text.find(attribute_name); position != std::string::npos;
+         position = tag_text.find(attribute_name, position + 1)) {
+        const bool stands_alone =
+            position > 0 && blanks.find(tag_text[position - 1]) != std::string::npos;
+        const std::size_t equals =
+            tag_text.find_first_not_of(blanks, position + attribute_name.size());
+        if (!stands_alone || equals == std::string::npos || tag_text[equals] != '=')
+            continue;
+        const std::size_t quote = tag_text.find_first_not_of(blanks, equals + 1);
+        if (quote == std::string::npos || (tag_text[quote] != '"' && tag_text[quote] != '\''))
+            continue;
+        const std::size_t closing_quote = tag_text.find(tag_text[quote], quote + 1);
+        if (closing_quote != std::string::npos)
+            return tag_text.substr(quote + 1, closing_quote - quote - 1);
+    }
+    return "";
+}
+
+/**
+ * Where the opening tag of the element `tag_name` starts in `text`, searched
+ * for from `from` and taken only before `until`; npos when there is none.
+ *
+ * The name has to end where the tag's does, at a blank, at '>' or at "/>":
+ * "PP_X.1" is also how "PP_X.10" begins, and a search for the bare name would
+ * take whichever comes first.
+ */
+inline std::size_t find_opening_tag(const std::string& text,
+                                    const std::string& tag_name,
+                                    std::size_t from,
+                                    std::size_t until) {
+    const std::string opening = "<" + tag_name;
+    const std::string name_ends = " \t\r\n>/";
+    for (std::size_t position = text.find(opening, from);
+         position != std::string::npos && position < until;
+         position = text.find(opening, position + 1)) {
+        const std::size_t after = position + opening.size();
+        if (after < text.size() && name_ends.find(text[after]) != std::string::npos)
+            return position;
+    }
+    return std::string::npos;
+}
+
+/**
+ * Build the error a malformed required attribute produces: the attribute
+ * `attribute_name` of the tag `tag_name` is missing (`found_value` empty) or is
+ * not `expected_kind`.
  *
  * Named separately so the "missing" and "unparseable" paths report the same
  * way: both are the same problem from a user's point of view — this file
  * cannot be read, and here is the field to look at.
  */
-inline std::runtime_error malformed_attribute_error(const std::string& attribute_name,
+inline std::runtime_error malformed_attribute_error(const std::string& tag_name,
+                                                    const std::string& attribute_name,
                                                     const std::string& source_description,
                                                     const std::string& expected_kind,
                                                     const std::string& found_value) {
-    std::string message = "Malformed UPF file " + source_description +
-                          ": required PP_HEADER "
-                          "attribute '" +
-                          attribute_name + "' ";
+    std::string message = "Malformed UPF file " + source_description + ": required " + tag_name +
+                          " attribute '" + attribute_name + "' ";
     if (found_value.empty()) {
         message += "is missing";
     } else {
@@ -136,12 +191,14 @@ inline std::runtime_error malformed_attribute_error(const std::string& attribute
 }
 
 /**
- * Read a required numeric attribute from a UPF header tag.
+ * The integer a required attribute holds, `value` as read (empty when the
+ * attribute is absent), for the attribute `attribute_name` of the tag
+ * `tag_name`.
  *
- * xml_attribute() returns an empty string for an attribute that is not present,
- * and handing that to the standard conversions yields "stoi: no conversion" —
- * an error naming neither the file nor the field, which is no help to someone
- * holding a pseudopotential that will not load. These two helpers name both.
+ * An absent attribute handed to the standard conversions yields "stoi: no
+ * conversion" — an error naming neither the file nor the field, which is no
+ * help to someone holding a pseudopotential that will not load. This names
+ * both.
  *
  * Trailing characters are rejected rather than ignored: std::stoi("20x0")
  * happily returns 20, and a mesh size silently truncated from a corrupt
@@ -150,43 +207,65 @@ inline std::runtime_error malformed_attribute_error(const std::string& attribute
  * Use only for attributes a file genuinely cannot omit. Optional attributes
  * (number_of_wfc, core_correction) stay tolerant of absence at their call sites.
  */
-inline int required_integer_attribute(const std::string& text,
-                                      const std::string& attribute_name,
-                                      const std::string& source_description) {
-    std::string value = trim(xml_attribute(text, attribute_name));
+inline int required_integer_value(const std::string& value,
+                                  const std::string& tag_name,
+                                  const std::string& attribute_name,
+                                  const std::string& source_description) {
     if (value.empty())
-        throw malformed_attribute_error(attribute_name, source_description, "an integer", "");
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "an integer", "");
 
     std::size_t characters_consumed = 0;
     int parsed_value = 0;
     try {
         parsed_value = std::stoi(value, &characters_consumed);
     } catch (const std::exception&) {
-        throw malformed_attribute_error(attribute_name, source_description, "an integer", value);
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "an integer", value);
     }
     if (!trim(value.substr(characters_consumed)).empty())
-        throw malformed_attribute_error(attribute_name, source_description, "an integer", value);
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "an integer", value);
     return parsed_value;
 }
 
-/// Read a required real-valued attribute from a UPF header tag.
-inline Real required_real_attribute(const std::string& text,
-                                    const std::string& attribute_name,
-                                    const std::string& source_description) {
-    std::string value = trim(xml_attribute(text, attribute_name));
+/// The real number a required attribute holds; required_integer_value() for a number.
+inline Real required_real_value(const std::string& value,
+                                const std::string& tag_name,
+                                const std::string& attribute_name,
+                                const std::string& source_description) {
     if (value.empty())
-        throw malformed_attribute_error(attribute_name, source_description, "a number", "");
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "a number", "");
 
     std::size_t characters_consumed = 0;
     Real parsed_value = 0.0;
     try {
         parsed_value = std::stod(value, &characters_consumed);
     } catch (const std::exception&) {
-        throw malformed_attribute_error(attribute_name, source_description, "a number", value);
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "a number", value);
     }
     if (!trim(value.substr(characters_consumed)).empty())
-        throw malformed_attribute_error(attribute_name, source_description, "a number", value);
+        throw malformed_attribute_error(
+            tag_name, attribute_name, source_description, "a number", value);
     return parsed_value;
+}
+
+/// Read a required integer attribute from a UPF header tag (required_integer_value()).
+inline int required_integer_attribute(const std::string& text,
+                                      const std::string& attribute_name,
+                                      const std::string& source_description) {
+    return required_integer_value(
+        trim(xml_attribute(text, attribute_name)), "PP_HEADER", attribute_name, source_description);
+}
+
+/// Read a required real-valued attribute from a UPF header tag (required_real_value()).
+inline Real required_real_attribute(const std::string& text,
+                                    const std::string& attribute_name,
+                                    const std::string& source_description) {
+    return required_real_value(
+        trim(xml_attribute(text, attribute_name)), "PP_HEADER", attribute_name, source_description);
 }
 
 /// Extract numeric data from an XML section body, skipping lines that contain XML tags.

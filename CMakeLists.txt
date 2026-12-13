@@ -848,6 +848,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_0_core/math/interpolation/test_uniform_q_grid.cpp
         tests/unit/layer_0_core/math/interpolation/test_uniform_q_grid_table.cpp
         tests/unit/layer_0_core/math/interpolation/test_lagrange.cpp
+        tests/unit/layer_0_core/math/test_least_squares_parabola.cpp
         tests/unit/layer_0_core/math/linear_algebra/test_blas.cpp
         tests/unit/layer_0_core/math/linear_algebra/test_lapack.cpp
         tests/unit/layer_0_core/math/linear_algebra/test_dense_matrix.cpp
@@ -861,6 +862,8 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_0_core/math/spherical/test_bessel.cpp
         tests/unit/layer_0_core/math/spherical/test_coefficients.cpp
         tests/unit/layer_0_core/math/differentiation/test_gradient.cpp
+        tests/unit/layer_0_core/math/differentiation/test_index_space.cpp
+        tests/unit/layer_0_core/math/differentiation/test_radial_function_slope.cpp
         tests/unit/layer_0_core/math/transform/test_spherical_bessel.cpp
         tests/unit/layer_0_core/math/test_phase_factor.cpp
         tests/unit/layer_0_core/math/test_tolerances.cpp
@@ -903,6 +906,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_3_representation/basis/planewave/internal/fft/test_stick_partition.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/test_g_vectors_grid.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/test_g_vector.cpp
+        tests/unit/layer_3_representation/basis/planewave/internal/test_sum_of_atomic_radial_functions.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/test_spherical_harmonics_table.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/test_miller_index_lookup.cpp
         tests/unit/layer_3_representation/basis/planewave/internal/fft/test_pair.cpp
@@ -925,12 +929,29 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_3_representation/pseudopotential/internal/test_projector.cpp
         tests/unit/layer_3_representation/pseudopotential/internal/test_wavefunction_atomic.cpp
         tests/unit/layer_3_representation/pseudopotential/test_set.cpp
+        tests/unit/layer_3_representation/pseudopotential/test_init.cpp
+        tests/unit/layer_3_representation/pseudopotential/ultrasoft/test_init.cpp
+        tests/unit/layer_3_representation/pseudopotential/paw/test_init.cpp
         tests/unit/layer_3_representation/pseudopotential/paw/test_compensation_charge.cpp
+        tests/unit/layer_3_representation/pseudopotential/paw/internal/test_core_kinetic_energy_density.cpp
         tests/unit/layer_3_representation/basis/planewave/pseudopotential/internal/test_beta_function_table.cpp
         tests/unit/layer_3_representation/basis/planewave/pseudopotential/test_reciprocal_projectors.cpp
         tests/unit/layer_4_computation/paw/one_center/test_radial_poisson.cpp
         tests/unit/layer_4_computation/paw/one_center/test_angular_grid.cpp
         tests/unit/layer_4_computation/paw/one_center/test_densities.cpp
+        tests/unit/layer_4_computation/paw/one_center/test_gradient.cpp
+        tests/unit/layer_4_computation/paw/one_center/test_species_context.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/one_center/test_valence.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/one_center/internal/test_pair_functions.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/test_meta_gga.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/test_factory.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/internal/meta_gga/test_block.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/internal/meta_gga/test_branch_evaluation.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/internal/meta_gga/test_branch_fields.cpp
+        tests/unit/layer_4_computation/paw/one_center/atom_terms/internal/meta_gga/test_species_terms.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/test_refusing_pointwise.cpp
+        tests/unit/layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/internal/test_pointwise.cpp
+        tests/unit/layer_4_computation/effective_potential/planewave/pseudopotential/test_init.cpp
         tests/unit/layer_4_computation/paw/one_center/test_energy_and_d_matrix.cpp
         tests/unit/layer_4_computation/paw/one_center/test_scf_terms.cpp
         tests/unit/layer_4_computation/paw/one_center/convention/test_registry.cpp
@@ -992,12 +1013,19 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_4_computation/effective_potential/planewave/internal/exchange_correlation_potential/test_factory.cpp
         tests/unit/layer_4_computation/flavors/test_non_self_consistent_field.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/test_accumulator.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/test_residual.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/test_von_weizsaecker.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/core/internal/test_valence_only_derivative.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/core/test_factory.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/core/test_null.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/core/test_pseudized.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/core/test_von_weizsaecker.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/estimate/test_von_weizsaecker_shifted.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/internal/estimate/test_thomas_fermi_weizsaecker.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_factory.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_null.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_computed.cpp
+        tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_computed_core_corrected.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_refusing.cpp
         tests/unit/layer_4_computation/kinetic_energy_density/planewave/source/test_checkpoint.cpp
         tests/unit/layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/test_own.cpp
@@ -1063,6 +1091,7 @@ if(Q3_BUILD_TESTS)
         tests/unit/io/output/test_device_transfers.cpp
         tests/unit/io/pseudopotential/test_upf_reader.cpp
         tests/unit/io/pseudopotential/test_paw_upf_reader.cpp
+        tests/unit/io/pseudopotential/upf_reader/test_utilities.cpp
         tests/unit/io/pseudopotential/test_functional_label.cpp
         tests/unit/io/pseudopotential/test_loader.cpp
         tests/unit/io/pseudopotential/test_pseudopotential_format_registry.cpp
@@ -1153,6 +1182,8 @@ if(Q3_BUILD_TESTS)
         tests/unit/layer_5_properties/density_of_states/interpolated/test_init.cpp
         # layer_5_properties: Ewald force and stress
         tests/unit/layer_5_properties/forces/planewave/internal/test_ewald.cpp
+        tests/unit/layer_5_properties/forces/planewave/pseudopotential/internal/test_core_correction.cpp
+        tests/unit/layer_5_properties/stress_tensor/planewave/pseudopotential/internal/test_core_correction.cpp
         tests/unit/layer_5_properties/stress_tensor/planewave/internal/test_ewald.cpp
         # layer_5_properties/isolated_system_correction
         tests/unit/layer_5_properties/stress_tensor/planewave/internal/exchange_correlation_gradient/test_factory.cpp

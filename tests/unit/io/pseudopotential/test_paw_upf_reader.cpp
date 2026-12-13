@@ -10,6 +10,8 @@
 
 #include "io/pseudopotential/loader.hpp"
 #include "io/pseudopotential/upf_reader.hpp"
+#include "layer_0_core/math/integration/simpson.hpp"
+#include "layer_3_representation/pseudopotential/internal/core_orbital.hpp"
 #include "layer_3_representation/pseudopotential/paw/init.hpp"
 #include "layer_3_representation/pseudopotential/paw/validation.hpp"
 #include "layer_3_representation/pseudopotential/set.hpp"
@@ -17,10 +19,14 @@
 
 #include "utils/temporary_path.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace q3;
 
@@ -346,4 +352,199 @@ TEST(PawUPFReaderTest, UPFv1PawStillRejectedAtReadTime) {
     }
     EXPECT_THROW(UPFReader::read(temporary_path), UnsupportedPseudopotentialTypeError);
     std::remove(temporary_path.c_str());
+}
+
+// ── Reader: the frozen core's orbitals ──────────────────────────────
+
+TEST(PawUPFReaderTest, CoreOrbitalsAreReadWithTheirShells) {
+    struct Shell {
+        int principal_quantum_number;
+        int angular_momentum;
+    };
+    struct Expected {
+        std::string element;
+        std::vector<Shell> shells;
+        Real atomic_number;
+    };
+    const std::vector<Expected> cases = {
+        {"C", {{1, 0}}, 6.0},
+        {"Si", {{1, 0}, {2, 0}, {2, 1}}, 14.0},
+        {"Cu", {{1, 0}, {2, 0}, {2, 1}}, 29.0},
+    };
+    for (const Expected& expected : cases) {
+        auto pseudopotential = UPFReader::read(paw_fixture(expected.element));
+        const auto& paw = as_paw(*pseudopotential);
+        ASSERT_EQ(paw.core_orbitals.size(), expected.shells.size()) << expected.element;
+        Real core_electrons = 0.0;
+        for (size_t index = 0; index < expected.shells.size(); index++) {
+            const CoreOrbital& orbital = paw.core_orbitals[index];
+            EXPECT_EQ(orbital.principal_quantum_number,
+                      expected.shells[index].principal_quantum_number)
+                << expected.element << " orbital " << index;
+            EXPECT_EQ(orbital.angular_momentum, expected.shells[index].angular_momentum)
+                << expected.element << " orbital " << index;
+            ASSERT_EQ(static_cast<int>(orbital.radial_values.size()), paw.mesh_size);
+
+            // Tabulated as r·φ and normalized: ∫ (r·φ)² dr = 1.
+            std::vector<Real> squared(orbital.radial_values.size());
+            for (size_t point = 0; point < squared.size(); point++)
+                squared[point] = orbital.radial_values[point] * orbital.radial_values[point];
+            EXPECT_NEAR(simpson_rule(squared, paw.radial_grid_derivative, paw.mesh_size), 1.0, 1e-6)
+                << expected.element << " orbital " << index;
+            core_electrons += 2.0 * (2.0 * orbital.angular_momentum + 1.0);
+        }
+        // The closed shells hold the electrons the valence charge leaves out.
+        EXPECT_NEAR(core_electrons + paw.valence_charge, expected.atomic_number, 1e-9)
+            << expected.element;
+    }
+}
+
+TEST(PawUPFReaderTest, FileWithoutACoreOrbitalSectionReadsWithNone) {
+    std::ifstream source(paw_fixture("Si"));
+    std::string content((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+    const auto section_start = content.find("<PP_GIPAW ");
+    const std::string section_close = "</PP_GIPAW>";
+    const auto section_end = content.find(section_close);
+    ASSERT_NE(section_start, std::string::npos);
+    ASSERT_NE(section_end, std::string::npos);
+    content.erase(section_start, section_end + section_close.size() - section_start);
+
+    const std::string path = test_support::make_temporary_path("_paw_without_core_orbitals.upf");
+    {
+        std::ofstream target(path);
+        target << content;
+    }
+    auto pseudopotential = UPFReader::read(path);
+    std::remove(path.c_str());
+    EXPECT_TRUE(as_paw(*pseudopotential).core_orbitals.empty());
+}
+
+namespace {
+
+/// The text of the silicon fixture.
+std::string silicon_fixture_text() {
+    std::ifstream source(paw_fixture("Si"));
+    return std::string((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+}
+
+/// `content` with its one occurrence of `original` replaced by `replacement`.
+std::string
+with_replaced(std::string content, const std::string& original, const std::string& replacement) {
+    const std::size_t position = content.find(original);
+    if (position == std::string::npos || content.find(original, position + 1) != std::string::npos)
+        throw std::logic_error("The fixture does not hold this text exactly once: " + original);
+    content.replace(position, original.size(), replacement);
+    return content;
+}
+
+/// `content` read as a UPF file.
+std::unique_ptr<Pseudopotential> read_text(const std::string& content) {
+    const std::string path = test_support::make_temporary_path("_paw_core_orbitals.upf");
+    {
+        std::ofstream target(path);
+        target << content;
+    }
+    try {
+        std::unique_ptr<Pseudopotential> pseudopotential = UPFReader::read(path);
+        std::remove(path.c_str());
+        return pseudopotential;
+    } catch (...) {
+        std::remove(path.c_str());
+        throw;
+    }
+}
+
+/// What `content`, read as a UPF file, is refused with; empty when it is read.
+std::string refusal_of(const std::string& content) {
+    try {
+        (void)read_text(content);
+    } catch (const std::runtime_error& error) {
+        return error.what();
+    }
+    return "";
+}
+
+} // namespace
+
+TEST(PawUPFReaderTest, MalformedCoreOrbitalSectionsAreRefusedWithWhatIsWrong) {
+    struct Malformation {
+        std::string original;
+        std::string replacement;
+        std::string expected;
+    };
+    const std::string count = "number_of_core_orbitals=\" 3\"";
+    const std::string first_shell = "label=\"1S\" n=\"1\" l=\"0\"";
+    const std::vector<Malformation> malformations = {
+        {"</PP_GIPAW_CORE_ORBITALS>", "", "unterminated PP_GIPAW_CORE_ORBITALS section"},
+        {count,
+         "",
+         "required PP_GIPAW_CORE_ORBITALS attribute 'number_of_core_orbitals' is missing"},
+        {count,
+         "number_of_core_orbitals=\" 3x\"",
+         "'number_of_core_orbitals' is not an integer (found \"3x\")"},
+        {count, "number_of_core_orbitals=\"-1\"", "PP_GIPAW_CORE_ORBITALS states -1 core orbitals"},
+        {count,
+         "number_of_core_orbitals=\"4\"",
+         "missing PP_GIPAW_CORE_ORBITAL.4 inside PP_GIPAW_CORE_ORBITALS"},
+        {"</PP_GIPAW_CORE_ORBITAL.2>", "", "PP_GIPAW_CORE_ORBITAL.2 has no closing tag"},
+        {first_shell,
+         "label=\"1S\" n=\"1\"",
+         "required PP_GIPAW_CORE_ORBITAL.1 attribute 'l' is missing"},
+        {first_shell,
+         "label=\"1S\" n=\"one\" l=\"0\"",
+         "required PP_GIPAW_CORE_ORBITAL.1 attribute 'n' is not an integer (found \"one\")"},
+        {first_shell,
+         "label=\"1S\" n=\"1\" l=\"1\"",
+         "PP_GIPAW_CORE_ORBITAL.1 states n = 1 and l = 1, which is no shell"},
+        // A section closed in its own tag holds nothing, so the orbitals it promises are absent.
+        {"<PP_GIPAW_CORE_ORBITALS number_of_core_orbitals=\" 3\">",
+         "<PP_GIPAW_CORE_ORBITALS number_of_core_orbitals=\" 3\"/>",
+         "missing PP_GIPAW_CORE_ORBITAL.1 inside PP_GIPAW_CORE_ORBITALS"},
+    };
+    const std::string fixture = silicon_fixture_text();
+    for (const Malformation& malformation : malformations) {
+        const std::string message =
+            refusal_of(with_replaced(fixture, malformation.original, malformation.replacement));
+        EXPECT_NE(message.find(malformation.expected), std::string::npos)
+            << "expected \"" << malformation.expected << "\", got \"" << message << "\"";
+    }
+}
+
+TEST(PawUPFReaderTest, CoreOrbitalsPastTheNinthAreToldFromTheFirst) {
+    /**
+     * ".1" is how ".10" and ".11" begin. Eleven orbitals, each tabulated as
+     * its own number and written last first, so that a search for the bare
+     * name meets ".11" and ".10" before ".1"; each tag also breaks its line
+     * right after the name, as a tag may.
+     */
+    constexpr int number_of_orbitals = 11;
+    const std::string section_open = "<PP_GIPAW_CORE_ORBITALS";
+    const std::string section_close = "</PP_GIPAW_CORE_ORBITALS>";
+    std::string section = section_open + " number_of_core_orbitals=\"11\">\n";
+    for (int index = number_of_orbitals; index >= 1; index--) {
+        const std::string name = "PP_GIPAW_CORE_ORBITAL." + std::to_string(index);
+        const std::string value = std::to_string(index) + ".0";
+        // Shells 1s to 11s: they need not be a real core to be read.
+        section += "<" + name + "\n type=\"real\" n=\"" + std::to_string(index) + "\" l=\"0\">\n" +
+                   value + " " + value + "\n</" + name + ">\n";
+    }
+    section += section_close;
+
+    std::string fixture = silicon_fixture_text();
+    const std::size_t section_start = fixture.find(section_open);
+    const std::size_t section_end = fixture.find(section_close);
+    ASSERT_NE(section_start, std::string::npos);
+    ASSERT_NE(section_end, std::string::npos);
+    fixture.replace(section_start, section_end + section_close.size() - section_start, section);
+
+    const std::unique_ptr<Pseudopotential> pseudopotential = read_text(fixture);
+    const PawPseudopotential& paw = as_paw(*pseudopotential);
+    ASSERT_EQ(static_cast<int>(paw.core_orbitals.size()), number_of_orbitals);
+    for (int index = 1; index <= number_of_orbitals; index++) {
+        const CoreOrbital& orbital = paw.core_orbitals[static_cast<std::size_t>(index - 1)];
+        EXPECT_EQ(orbital.principal_quantum_number, index);
+        EXPECT_EQ(orbital.radial_values[0], static_cast<Real>(index)) << "orbital " << index;
+        EXPECT_EQ(orbital.radial_values[1], static_cast<Real>(index)) << "orbital " << index;
+        EXPECT_EQ(orbital.radial_values[2], 0.0) << "orbital " << index;
+    }
 }

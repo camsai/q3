@@ -3,13 +3,15 @@
 /**
  * Factories of the τ source of a run.
  *
- * create_planewave_kinetic_energy_density_source() is the one place a
- * run asks whether its functional reads the kinetic energy density. One that
- * does not gets the null source, and with it no τ, no v_τ handed to any solver,
- * no Hamiltonian term and no τ fields in the checkpoint. One that does gets the
- * source offered for it: τ from the orbitals for a self-consistent run, the
- * saved τ and v_τ for a non-self-consistent one, or a refusal where τ is not
- * implemented (ultrasoft and PAW).
+ * create_planewave_kinetic_energy_density_source() is where a run asks
+ * whether its functional reads the kinetic energy density for its τ source
+ * (create_planewave_core_kinetic_energy_density() asks the same for the τ of
+ * its core charge). One that does not gets the null source, and with it no τ,
+ * no v_τ handed to any solver, no Hamiltonian term and no τ fields in the
+ * checkpoint. One that does gets the source offered for it: τ from the
+ * orbitals for a self-consistent run, the saved τ and v_τ for a
+ * non-self-consistent one, or a refusal where a dataset cannot give its part
+ * of τ (RefusingPlanewaveKineticEnergyDensitySource lists the reasons).
  *
  * create_checkpoint_planewave_kinetic_energy_density_source() is the
  * source a non-self-consistent pass offers: the saved fields when the

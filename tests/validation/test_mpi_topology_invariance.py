@@ -429,6 +429,115 @@ def test_paw_energy_force_and_stress_are_kpoint_pool_invariant(q3_bin, tmp_path)
         )
 
 
+# ── A meta-GGA with a PAW dataset ────────────────────────────────────────────
+
+DIAMOND_PAW_INPUT = EXAMPLES_DIRECTORY / "total_energy--insulator--diamond" / "paw.yml"
+DIAMOND_PAW_PREFIX = "c_paw"
+
+
+def run_diamond_paw_meta_gga_with_topology(
+    q3_bin: str, number_of_ranks: int, number_of_pools: int, working_directory: Path
+):
+    """Run r2SCAN on PAW diamond with one atom off its site; return the finished process."""
+    overlay = {
+        "model": {"functional": "r2scan"},
+        "method": {
+            "scf": {
+                "convergence_threshold": 1.0e-12,
+                "kgrid": {"dimensions": [2, 2, 2], "shifts": [1, 1, 1]},
+            }
+        },
+        "control": {
+            "disable_symmetry": True,
+            "use_deterministic_fft_planning": True,
+            "compute_forces": True,
+            "compute_stress": False,
+        },
+        "material": {
+            "lattice": {
+                "type": "FCC",
+                "a": 2.522005513439753,
+                "units": {"length": "angstrom", "angle": "degree"},
+            },
+            "basis": {
+                "elements": [{"id": 0, "value": "C"}, {"id": 1, "value": "C"}],
+                "coordinates": [
+                    {"id": 0, "value": [0.0, 0.0, 0.0]},
+                    {"id": 1, "value": [0.27, 0.25, 0.25]},
+                ],
+            },
+        },
+    }
+    input_path = apply_config_overlay(DIAMOND_PAW_INPUT, overlay, working_directory)
+    return subprocess.run(
+        [
+            "mpirun",
+            "-np",
+            str(number_of_ranks),
+            q3_bin,
+            "--pools",
+            str(number_of_pools),
+            str(input_path),
+        ],
+        cwd=str(working_directory),
+        capture_output=True,
+        text=True,
+        timeout=1200,
+    )
+
+
+def test_paw_meta_gga_energy_and_forces_are_kpoint_pool_invariant(q3_bin, tmp_path):
+    """
+    r2SCAN with a PAW dataset gives the same energy and forces on one pool and on two.
+
+    The terms a meta-GGA adds to a PAW run are all in play: τ of the pseudo orbitals
+    summed over the pools, the pseudized core τ on the grid with its force, and the
+    one-center terms with τ, which are dealt out over the ranks. Measured: 3e-14 Ry and
+    2e-15 Ry/bohr between one pool and two, 4e-14 Ry and 5e-15 Ry/bohr with four.
+    """
+    results_by_number_of_pools = {}
+    for number_of_pools in (1, 2):
+        directory = tmp_path / f"pools_{number_of_pools}"
+        finished = run_diamond_paw_meta_gga_with_topology(
+            q3_bin, number_of_pools, number_of_pools, directory
+        )
+        assert finished.returncode == 0, finished.stdout + finished.stderr
+        results_by_number_of_pools[number_of_pools] = load_results_json(
+            directory / "output", DIAMOND_PAW_PREFIX
+        )
+    baseline = results_by_number_of_pools[1]
+    candidate = results_by_number_of_pools[2]
+    assert (baseline.runtime_log.incomplete or Incomplete()).forces is None
+    assert max(abs(component) for force in atomic_forces(baseline) for component in force) > (
+        1.0e-2
+    )
+    assert (
+        abs(candidate.properties.total_energy.value - baseline.properties.total_energy.value)
+        < TOPOLOGY_INVARIANCE_TOLERANCE_RYDBERG
+    )
+    assert (
+        max(
+            abs(
+                atomic_forces(candidate)[atom][direction] - atomic_forces(baseline)[atom][direction]
+            )
+            for atom in range(len(atomic_forces(baseline)))
+            for direction in range(3)
+        )
+        < SHARED_POOL_FORCE_TOLERANCE_RY_PER_BOHR
+    )
+
+
+def test_paw_meta_gga_refuses_ranks_sharing_a_kpoint_pool(q3_bin, tmp_path):
+    """
+    A meta-GGA is evaluated on the whole density grid, with any pseudopotential, so two
+    ranks in one pool, which split that grid, are refused at the first potential and told
+    what to run instead.
+    """
+    finished = run_diamond_paw_meta_gga_with_topology(q3_bin, 2, 1, tmp_path)
+    assert finished.returncode != 0
+    assert "one rank per k-point pool" in finished.stdout + finished.stderr
+
+
 # ── Local Thomas-Fermi preconditioning under a shared pool ───────────────────
 
 SI_REFERENCE_INPUT = SI_EXAMPLE_DIRECTORY / "reference" / "nc" / "scf_qe.in"

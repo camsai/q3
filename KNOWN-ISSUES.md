@@ -478,6 +478,48 @@ and non-magnetic states does not cancel that constant, and it disagrees with an
 independent reference code's. The nickel gate therefore checks the moment only, and says
 why.
 
+### A meta-GGA does not converge on the example silicon PAW dataset above about 26 Ry
+
+**Status:** open. It is the dataset's overlap operator, not the functional's terms.
+**Affects:** `examples/data/pseudopotentials/paw/Si.upf` with a functional that reads the
+kinetic energy density (measured with r2SCAN).
+
+That dataset's overlap operator has a negative eigenvalue on its projectors once the
+plane-wave cutoff passes about 26 Ry. With PBE the run still converges at the example's
+40 Ry. With r2SCAN the first four iterations go as they should, the energy settling to
+1e-3 Ry and the density residual to 2e-4, and at the fifth, where the eigensolver's
+tolerance tightens, a state falls into the negative part of the overlap: the energy drops
+by tens of Rydberg and the run never recovers. Below the threshold it converges, in 18
+iterations at 20 Ry and 36 at 25 Ry, and the diamond and copper datasets, whose overlap is
+positive, converge at their own cutoffs. Until the eigensolver recognises the case and
+says so, run a meta-GGA on this dataset at 25 Ry or below, or use another dataset. The
+silicon numbers in [FUNCTIONALITY.md](FUNCTIONALITY.md) §1.3 are at 22 Ry for this
+reason.
+
+### A meta-GGA with PAW needs a finer density grid than a GGA
+
+**Status:** open, characterized.
+**Affects:** energies of PAW runs with a functional that reads the kinetic energy density,
+most where the dataset's compensation charge is large.
+
+On the plane-wave grid the functional sees the pseudo density with its compensation
+charge, and τ of the pseudo orbitals with the pseudized core's. The compensation charge
+carries no τ, so where it dominates, τ lies below the least the density allows, and
+LibXC evaluates the functional at that limit instead. The energy is then not a smooth
+function of the density there, and the grid sum converges slowly. At convergence with
+r2SCAN, τ is below the bound at none of diamond's 46656 grid points, at 264 of silicon's
+27000, and at 7036 of copper's 27000.
+
+Measured as the change of the total energy with the density cutoff, at a fixed
+wavefunction cutoff: diamond (60 Ry, 480 to 720 Ry) 0.006 mRy with PBE and 0.18 mRy with
+r2SCAN; copper (45 Ry, 360 to 720 Ry) 0.09 mRy with PBE and 1.4 mRy with r2SCAN. An
+equation of state shows the same thing as scatter: the fit residual is 1e-5 Ry for diamond
+and silicon with either functional, and for copper 8e-6 Ry with PBE and 3e-4 Ry with
+r2SCAN, so copper's r2SCAN lattice constant at 45/360 Ry (3.553 Å) is not a result. The
+pseudo one-center term takes the same pair away inside each sphere, so what is left is
+the grid's error, not a wrong energy; a finer density grid reduces it. Converge the
+density cutoff separately for such a run.
+
 ### PAW one-center residual grows with d-character
 
 **Status:** open, characterized, five hypotheses falsified.
@@ -639,6 +681,31 @@ does that, request a band or two more than a calculation reads. Tracked in
 [TODOs.md](TODOs.md) §2.1. The 68.8 meV and 0.85 meV this entry used to quote
 came from a looser re-diagonalization, resolved 2026-10-08 (below).
 
+## Functionals of the kinetic energy density
+
+### A functional of τ whose `v_τ` follows a core charge leaves a force residual
+
+**Status:** open. Found 2026-12-02.
+**Affects:** forces of a run with a nonlinear core correction and a functional of τ whose
+`v_τ` depends on the density the functional sees, core charge included.
+
+Two-atom silicon with the ONCV dataset `nc/Si.upf`, one atom displaced, Perdew-Zunger plus
+0.3 ∫ τ (1 + 20 ρ), 20 Ry, 2×2×2: the force on the displaced atom is 8.2e-5 Ry/bohr from a
+central difference of the total energy. The same functional without a core charge
+(`Si.pz-vbc.UPF`) agrees to 1.2e-7, and the functional with a uniform `v_τ` on the core
+dataset to 2.2e-6. The residual does not move with the convergence threshold (9.2e-5,
+8.2e-5 and 8.1e-5 at 1e-9, 1e-12 and 1e-14), is 7.7e-5 at 40 Ry and 6.7e-5 with
+`control.use_exact_wavefunction_grid`, and is not linear in the strength (5e-6 at 0.03).
+
+What is known: the core-correction term itself is exact. With the converged density and
+the τ of the final orbitals held fixed and only the core moved, it equals the
+finite-difference `E_xc` to 5e-8 Ry/bohr. The potential the run stored differs from that one
+by up to 8e-6 Ry in a G-space component, at equal `E_xc`, because the τ the run's source
+holds and the τ accumulated again from its final orbitals differ at that level with this
+dataset and not without a core charge; that moves the core-correction force by 2.8e-5
+Ry/bohr, so it is part of the residual and not all of it. What sets that difference, and
+the rest, is not understood.
+
 ## Testing coverage gaps
 
 ### QE-comparison validation only runs on developer machines
@@ -682,6 +749,85 @@ the device with itself. The reference has to come from a build with `Q3_WITH_CUD
 energy as agreeing to 1e-7 Ry, not 1e-10.
 
 ## Resolved
+
+### A small density residual ended the SCF of a functional of τ while τ still moved (resolved 2026-12-02)
+
+**Affected:** a self-consistent run whose functional reads the kinetic energy density τ (a
+meta-GGA, or a model a build-time add-on registers). No other run: the parity matrix is
+byte-identical.
+
+**What was wrong.** Convergence was decided by the density residual alone. τ is not mixed,
+and the `v_τ` in the Hamiltonian is the one the functional returned for the τ of the
+diagonalization before, so the density can be self-consistent to the threshold while τ, and
+`v_τ` after it, are not.
+
+**Fix.** The τ source measures, each time the orbitals change, how far their τ moved since
+the time before: `½ Σ ∫ |v_τ| (Δτ)² / τ̄`, in Rydberg and second order in the change, like the
+density residual, with `|v_τ|/τ` standing in for the curvature `∂v_τ/∂τ` that no functional
+returns (`kinetic_energy_density_residual()` gives the reasoning). The iterator requires it
+below the same convergence threshold, beside the density residual and the Hubbard
+occupation residual. A functional that does not read τ has the null source, whose residual
+is zero.
+
+**Measured,** two-atom silicon, Perdew-Zunger plus ∫ τ (1 + 20 ρ), 16 Ry; iterations and the
+error of the total energy at exit against a run converged to 1e-13:
+
+| Mesh  | Threshold | Before         | After          |
+| ----- | --------- | -------------- | -------------- |
+| 2×2×2 | 1e-6      | 7, 1.8e-7 Ry   | 8, 9.4e-8 Ry   |
+| 2×2×2 | 1e-8      | 10, 9.8e-10 Ry | 10, 9.8e-10 Ry |
+| 2×2×2 | 1e-10     | 11, 3.2e-11 Ry | 12, 4.0e-12 Ry |
+| Γ     | 1e-6      | 10, 2.0e-7 Ry  | 10, 2.0e-7 Ry  |
+| Γ     | 1e-8      | 11, 2.0e-8 Ry  | 15, 1.7e-9 Ry  |
+| Γ     | 1e-10     | 16, 4.3e-11 Ry | 17, 1.6e-11 Ry |
+
+Before, the Γ run at 1e-8 stopped with the energy 2.0e-8 Ry off, twice its threshold; after,
+every run stops inside its threshold, for zero to four more iterations.
+
+**Tests.** `PlanewavePseudopotentialKohnShamSCFIterator.ASmallDensityResidualDoesNotConvergeAMovingKineticEnergyDensity`
+stops a run after three iterations, sets the density residual to zero and requires the
+iteration not to count as converged until the orbitals are reported unchanged; it fails
+without the fix. `TheDensityResidualAloneConvergesAFunctionalOfTheDensity` holds the other
+side. The metric is covered in `test_residual.cpp`, the sources in their own tests.
+
+### The core-correction force and stress of a functional of τ used the valence potential (resolved 2026-12-02)
+
+**Affected:** forces, and the core-correction term of the stress, of a run with a nonlinear
+core correction and a functional that reads the kinetic energy density τ. A functional of
+the density and its gradient is untouched: its two potentials are the same numbers.
+
+**What was wrong.** A core charge is given the von Weizsäcker share of τ,
+`W[ρ_valence + ρ_core] − W[ρ_valence]`. Moving the core at a fixed valence density
+differentiates the first term only, but the force and stress contracted the core charge
+with `V_xc`, which also holds the slopes of `−W[ρ_valence]`: an extra
+`∫ v_τ · δW/δρ[ρ_valence] · ∂ρ_core/∂R` that is not in the energy.
+
+**Fix.** The density a functional sees keeps the part of `V_xc` that only the valence density
+feels (`CoreCorrectedPlanewaveExchangeCorrelationDensity`) and gives the potential a core
+charge feels, `∂E_xc/∂ρ_core`, as `V_xc` less that part. `EffectivePotentialResult` and the SCF
+state carry it as `core_charge_exchange_correlation_potential_g`, and the core-correction
+force and stress read it.
+
+**Measured,** force on a displaced atom along its displacement against a central difference
+of the energy, two-atom silicon with the ONCV dataset `nc/Si.upf` (which has a core charge),
+difference in Ry/bohr:
+
+| Case                                                                | Before  | After  |
+| ------------------------------------------------------------------- | ------- | ------ |
+| Core moved at a fixed density and τ, E = ∫ τ² (12/48 Ry)            | 1.37e-2 | < 1e-8 |
+| Converged SCF, Perdew-Zunger plus 0.3 ∫ τ (20 Ry, 2×2×2)            | 8.5e-3  | 2.2e-6 |
+| Converged SCF, Perdew-Zunger plus 0.3 ∫ τ (1 + 20 ρ) (20 Ry, 2×2×2) | 4.2e-2  | 8.2e-5 |
+| Converged SCF, Perdew-Zunger alone (same cell)                      | 9e-8    | 9e-8   |
+
+The 8.2e-5 Ry/bohr left in the third row is not this term; see "A functional of τ whose
+`v_τ` follows a core charge leaves a force residual" above.
+
+**Tests.** `CoreCorrectionForceCalculator.IsTheDerivativeOfTheEnergyOfAFunctionalOfTau`
+moves the core charge at a fixed valence density and stored τ and compares the force with
+the finite-difference energy, and requires the force taken with `V_xc` to be visibly wrong;
+`KineticEnergyDensityFunctionalIntegration.ForceWithACoreChargeIsTheEnergysDerivative` is
+the second row. Both fail without the fix. `AGradientCorrectedFunctionalFeelsOnePotential`
+requires PBE's two potentials to be equal bit for bit.
 
 ### Band-path re-solves did not set the diagonalizer up for their spin channel (resolved 2026-12-02)
 

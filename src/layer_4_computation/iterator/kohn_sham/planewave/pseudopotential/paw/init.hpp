@@ -7,7 +7,7 @@
  * iterator rather than standing beside it. Everything the ultrasoft pathway
  * does is what PAW needs too — the compensation charge on the grid, the
  * S-operator from the dataset's q_ij, the projector overlap coefficients — and
- * four things are added on top:
+ * five things are added on top:
  *
  *   1. **D gets a one-center term.** After the ultrasoft D is built from
  *      ∫v_eff·Q, (D¹ − D̃¹)_Hxc is added per atom, rebuilt each step from the
@@ -21,6 +21,16 @@
  *   4. **ρ_ij is mixed with the density.** It is a second self-consistent
  *      quantity, so it goes through the density mixer as part of the mixed
  *      state rather than straight back into D; see `mix_density`.
+ *   5. **A functional that reads the kinetic energy density runs.** The
+ *      ultrasoft iterator refuses one, because an ultrasoft dataset has
+ *      nothing to build the augmentation of τ from. A PAW dataset has: the
+ *      partial waves give τ¹ − τ̃¹ on each atom's radial grid, where the
+ *      one-center terms evaluate the functional with it, and the core
+ *      orbitals give the core's τ. So this iterator offers such a functional
+ *      τ of the pseudo orbitals, as a norm-conserving run does, and gives the
+ *      pseudized core charge on the grid its pseudized τ (Sun et al., Phys.
+ *      Rev. B 84, 035117 (2011)). The τ term of the Hamiltonian acts on the
+ *      pseudo orbitals as it does there; its one-center part is in D.
  *
  * That second subtraction is not optional bookkeeping. The one-center
  * potential entered the band energy through D, so without removing it the
@@ -52,11 +62,19 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/ultrasoft/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/pseudized.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/computed_core_corrected.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/factory.hpp"
 #include "layer_4_computation/paw/one_center/occupation_symmetrization.hpp"
 #include "layer_4_computation/paw/one_center/scf_terms.hpp"
 
@@ -97,6 +115,46 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
 
   protected:
     paw_one_center::PawOneCenterTerms one_center_terms_;
+
+    /**
+     * τ of the pseudo orbitals, as for norm-conserving datasets: the
+     * augmentation part lives on the atoms' radial grids, in the one-center
+     * terms, not on this grid. It is kept consistent with the density
+     * exchange-correlation sees, pseudized core charge included, since the
+     * valence density alone, with its compensation charge, is not a density
+     * of orbitals (CoreCorrectedComputedPlanewaveKineticEnergyDensitySource).
+     * Asked only once every dataset can give its part of τ: a cell that mixes
+     * PAW with ultrasoft datasets is refused first, with the ultrasoft
+     * dataset's own words (kinetic_energy_density_refusal()), since its atoms
+     * would have no augmentation of τ at all.
+     */
+    [[nodiscard]] std::unique_ptr<PlanewaveKineticEnergyDensitySource>
+    create_orbital_kinetic_energy_density() override {
+        return std::make_unique<CoreCorrectedComputedPlanewaveKineticEnergyDensitySource>(
+            planewave_basis_,
+            crystal_structure(),
+            kpoint_grid(),
+            quantum_system(),
+            charge_density_real_,
+            brillouin_zone_sum_symmetrizer(),
+            quantum_system_snapshot_->pseudopotential_basis().core_charge_density_real());
+    }
+
+    /**
+     * The datasets' pseudized core τ, which the pseudized core charge on the
+     * grid carries for a functional that reads τ. Built only for such a
+     * functional; for any other the calculator gives the potential the
+     * norm-conserving datasets' one would.
+     */
+    [[nodiscard]] std::unique_ptr<PlanewaveCoreKineticEnergyDensity>
+    create_core_kinetic_energy_density() override {
+        const auto& pseudopotential_basis = quantum_system_snapshot_->pseudopotential_basis();
+        return std::make_unique<PseudizedPlanewaveCoreKineticEnergyDensity>(
+            planewave_basis_,
+            crystal_structure(),
+            pseudopotential_basis.pseudopotential_set(),
+            pseudopotential_basis.core_charge_density_table().q_grid());
+    }
 
     /**
      * The point-group average of ρ_ij, built once from this cell's operations.
@@ -173,10 +231,15 @@ class PawPlanewavePseudopotentialKohnShamSCFIterator
              * copies that came out of each pool's own mixing step may not be.
              */
             one_center_terms_.distribute_atoms_over(execution_policy());
+            /**
+             * How an atom's terms are evaluated follows from the pointwise
+             * form the functional hands over, with or without the kinetic
+             * energy density; a functional with neither refuses here, by name.
+             */
             one_center_terms_.build(
                 crystal_structure(),
                 quantum_system_snapshot_->pseudopotential_basis().pseudopotential_set(),
-                exchange_correlation().pointwise());
+                paw_one_center::create_one_center_atom_terms(exchange_correlation()));
             log::info("     PAW: one-center engine active for {} atoms",
                       crystal_structure().number_of_atoms());
             build_occupation_symmetrizer();

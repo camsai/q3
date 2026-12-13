@@ -2,35 +2,35 @@
 
 /**
  * CoreCorrectedPlanewaveExchangeCorrelationDensity — the valence density plus
- * the core charge of a nonlinear core correction, as exchange-correlation sees
- * it.
+ * the datasets' core charge (a norm-conserving or ultrasoft dataset's nonlinear
+ * core correction, a PAW dataset's pseudized core ñ_c), as exchange-correlation
+ * sees it.
  *
  * The core charge is split equally between the spin channels, and added to the
  * valence density in both forms: on the grid points, and in reciprocal space,
  * where the valence density's transform gains the core charge's own
  * coefficients (so the core charge is never transformed again).
  *
- * The kinetic energy density belongs to the density it is read with. The
- * orbitals give τ of the valence density; the core charge has no orbitals, and
- * adding it to ρ alone would leave τ below the von Weizsäcker bound
- * W[ρ] = |∇ρ|²/(8ρ) that every density's τ obeys, which no functional of τ is
- * built for. So the core charge is given the least τ it can have:
+ * The kinetic energy density belongs to the density it is read with: a
+ * functional that reads τ reads the core charge's τ with it. Where that τ comes
+ * from depends on the datasets (the least a density can have, for a charge
+ * that comes with none; the datasets' own, for PAW), so it is the
+ * PlanewaveCoreKineticEnergyDensity this density is given that adds each
+ * channel's share and takes the derivative with respect to τ back.
  *
- *     τ = τ_valence + W[ρ_valence + ρ_core] − W[ρ_valence] ,
- *
- * which leaves τ − W, the part a meta-GGA measures, exactly the valence
- * orbitals' own. The added term depends on the valence density, and a
- * derivative with respect to τ goes through it into the potential: with
- * ∂W/∂ρ = −|∇ρ|²/(8ρ²) and ∂W/∂∇ρ = ∇ρ/(4ρ), taken at the density seen minus
- * the same at the valence density.
+ * A share of τ may depend on the valence density in a way the core charge
+ * does not repeat. What a derivative with respect to τ implies through that
+ * dependence is felt by the valence density only: the core τ hands it back
+ * apart (PlanewaveValenceOnlyDensityDerivative), and this density folds it into
+ * the potential, its divergence taken here, and keeps it, so that
+ * core_charge_potential_g() can take it out of V_xc again for the force and
+ * stress of the core correction.
  */
 
-#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <vector>
 
-#include "layer_0_core/math/tolerances.hpp"
 #include "layer_0_core/types/init.hpp"
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/basis/planewave/density_gradient_operator.hpp"
@@ -39,11 +39,12 @@
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/internal/vector_field.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/init.hpp"
 #include "layer_4_computation/effective_potential/planewave/internal/exchange_correlation_density/valence.hpp"
-#include "layer_4_computation/kinetic_energy_density/planewave/von_weizsaecker.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/internal/valence_only_derivative.hpp"
 
 namespace q3 {
 
-/// The valence density plus a nonlinear core correction's core charge.
+/// The valence density plus a dataset's core charge, with the τ that charge carries.
 class CoreCorrectedPlanewaveExchangeCorrelationDensity
     : public PlanewaveExchangeCorrelationDensity {
   public:
@@ -52,7 +53,8 @@ class CoreCorrectedPlanewaveExchangeCorrelationDensity
      * channels on the owned grid points, borrowed for the lifetime of this
      * object. `core_charge_density_g` is the core charge by global G-vector
      * index and `core_charge_density_real` the same charge on the owned grid
-     * points.
+     * points. `core_kinetic_energy_density` is the τ that charge carries,
+     * borrowed for the lifetime of this object.
      */
     CoreCorrectedPlanewaveExchangeCorrelationDensity(
         const PlanewaveBasis& planewave_basis,
@@ -60,13 +62,16 @@ class CoreCorrectedPlanewaveExchangeCorrelationDensity
         const std::vector<std::vector<Real>>& charge_density_real,
         int number_of_spin_components,
         const std::vector<Complex>& core_charge_density_g,
-        const std::vector<Real>& core_charge_density_real)
-        : valence_(
+        const std::vector<Real>& core_charge_density_real,
+        const PlanewaveCoreKineticEnergyDensity& core_kinetic_energy_density)
+        : planewave_basis_(planewave_basis)
+        , valence_(
               planewave_basis, crystal_structure, charge_density_real, number_of_spin_components)
         , density_(static_cast<std::size_t>(number_of_spin_components))
         , density_g_(static_cast<std::size_t>(number_of_spin_components))
         , density_gradient_operator_(planewave_basis, crystal_structure)
-        , density_gradient_by_spin_(static_cast<std::size_t>(number_of_spin_components)) {
+        , density_gradient_by_spin_(static_cast<std::size_t>(number_of_spin_components))
+        , core_kinetic_energy_density_(core_kinetic_energy_density) {
         const int local_grid_points = planewave_basis.fft_rho().local_grid_points();
         const LocalDensityGLayout& layout = planewave_basis.local_density_g_layout();
         for (int spin_index = 0; spin_index < number_of_spin_components; ++spin_index) {
@@ -122,79 +127,67 @@ class CoreCorrectedPlanewaveExchangeCorrelationDensity
         return gradient;
     }
 
-    /// Add W[ρ_valence + ρ_core] − W[ρ_valence], the core charge's least τ.
+    /// Add this channel's share of the core charge's τ, as the core's τ says.
     void add_kinetic_energy_density_share(int spin_index,
                                           std::vector<Real>& kinetic_energy_density) override {
-        const std::vector<Real>& seen = density_[spin_index];
-        const std::vector<Real>& valence = valence_.density(spin_index);
-        const ExchangeCorrelationEvaluationVectorField& seen_gradient =
-            density_gradient(spin_index);
-        const ExchangeCorrelationEvaluationVectorField& valence_gradient =
-            valence_.density_gradient(spin_index);
-        for (std::size_t point = 0; point < kinetic_energy_density.size(); ++point) {
-            kinetic_energy_density[point] +=
-                PlanewaveVonWeizsaeckerKineticEnergyDensity::value(
-                    seen[point], gradient_squared(seen_gradient, point)) -
-                PlanewaveVonWeizsaeckerKineticEnergyDensity::value(
-                    valence[point], gradient_squared(valence_gradient, point));
-        }
+        core_kinetic_energy_density_.add_share(spin_index, *this, valence_, kinetic_energy_density);
     }
 
     /**
-     * Push d·(∂W/∂ρ at the density seen − at the valence density) as a density
-     * derivative and d·(∂W/∂∇ρ, likewise) as a gradient derivative.
+     * Push what a derivative with respect to τ implies through the core's τ, as
+     * it says. The part it hands back for the valence density alone is pushed
+     * as one density derivative, its divergence taken here, and kept, averaged
+     * over spin, for core_charge_potential_g() to take out again.
      */
     void push_kinetic_energy_density_share_derivative(
         int spin_index,
         const std::vector<Real>& derivative,
         ExchangeCorrelationEvaluation& evaluation) override {
-        const std::vector<Real>& seen = density_[spin_index];
-        const std::vector<Real>& valence = valence_.density(spin_index);
-        const ExchangeCorrelationEvaluationVectorField& seen_gradient =
-            density_gradient(spin_index);
-        const ExchangeCorrelationEvaluationVectorField& valence_gradient =
-            valence_.density_gradient(spin_index);
-        const std::size_t points = derivative.size();
-        std::vector<Real> density_derivative(points);
-        ExchangeCorrelationEvaluationVectorField gradient_derivative;
-        gradient_derivative.x.resize(points);
-        gradient_derivative.y.resize(points);
-        gradient_derivative.z.resize(points);
-        for (std::size_t point = 0; point < points; ++point) {
-            const Real seen_slope = PlanewaveVonWeizsaeckerKineticEnergyDensity::density_derivative(
-                seen[point], gradient_squared(seen_gradient, point));
-            const Real valence_slope =
-                PlanewaveVonWeizsaeckerKineticEnergyDensity::density_derivative(
-                    valence[point], gradient_squared(valence_gradient, point));
-            const Real seen_factor =
-                PlanewaveVonWeizsaeckerKineticEnergyDensity::gradient_derivative_factor(
-                    seen[point]);
-            const Real valence_factor =
-                PlanewaveVonWeizsaeckerKineticEnergyDensity::gradient_derivative_factor(
-                    valence[point]);
-            density_derivative[point] = derivative[point] * (seen_slope - valence_slope);
-            gradient_derivative.x[point] =
-                derivative[point] *
-                (seen_gradient.x[point] * seen_factor - valence_gradient.x[point] * valence_factor);
-            gradient_derivative.y[point] =
-                derivative[point] *
-                (seen_gradient.y[point] * seen_factor - valence_gradient.y[point] * valence_factor);
-            gradient_derivative.z[point] =
-                derivative[point] *
-                (seen_gradient.z[point] * seen_factor - valence_gradient.z[point] * valence_factor);
+        PlanewaveValenceOnlyDensityDerivative valence_only =
+            core_kinetic_energy_density_.push_share_derivative(
+                spin_index, *this, valence_, derivative, evaluation);
+        if (valence_only.empty()) {
+            return;
         }
-        evaluation.add_density_derivative(spin_index, density_derivative);
-        evaluation.add_density_gradient_derivative(spin_index, gradient_derivative);
+        std::vector<Real>& valence_only_potential = valence_only.density_derivative;
+        density_gradient_operator_.subtract_gradient_divergence(valence_only.gradient_derivative.x,
+                                                                valence_only.gradient_derivative.y,
+                                                                valence_only.gradient_derivative.z,
+                                                                valence_only_potential);
+        evaluation.add_density_derivative(spin_index, valence_only_potential);
+        if (valence_only_potential_.empty()) {
+            valence_only_potential_.assign(valence_only_potential.size(), 0.0);
+        }
+        const Real spin_average_weight = 1.0 / static_cast<Real>(number_of_spin_components());
+        for (std::size_t point = 0; point < valence_only_potential.size(); ++point) {
+            valence_only_potential_[point] += spin_average_weight * valence_only_potential[point];
+        }
+    }
+
+    /**
+     * V_xc less the part only the valence density feels: the transform of the
+     * spin-averaged valence-only potential pushed so far. Nothing was pushed
+     * for a functional that does not read τ, or by a core τ that does not
+     * depend on the valence density, and V_xc is returned as it is, without a
+     * transform.
+     */
+    [[nodiscard]] std::vector<Complex> core_charge_potential_g(
+        const std::vector<Complex>& exchange_correlation_potential_g) const override {
+        std::vector<Complex> core_charge_potential_g = exchange_correlation_potential_g;
+        if (valence_only_potential_.empty()) {
+            return core_charge_potential_g;
+        }
+        std::vector<Complex> valence_only_potential_g;
+        planewave_basis_.rho_r_to_g(valence_only_potential_, valence_only_potential_g);
+        for (std::size_t g_vector_index = 0; g_vector_index < core_charge_potential_g.size();
+             ++g_vector_index) {
+            core_charge_potential_g[g_vector_index] -= valence_only_potential_g[g_vector_index];
+        }
+        return core_charge_potential_g;
     }
 
   private:
-    /// |∇ρ|² at one grid point.
-    [[nodiscard]] static Real
-    gradient_squared(const ExchangeCorrelationEvaluationVectorField& gradient, std::size_t point) {
-        return gradient.x[point] * gradient.x[point] + gradient.y[point] * gradient.y[point] +
-               gradient.z[point] * gradient.z[point];
-    }
-
+    const PlanewaveBasis& planewave_basis_;
     /// The valence density on its own, with its reciprocal-space form and gradient.
     ValencePlanewaveExchangeCorrelationDensity valence_;
     std::vector<std::vector<Real>> density_;
@@ -202,6 +195,12 @@ class CoreCorrectedPlanewaveExchangeCorrelationDensity
     PlanewaveDensityGradientOperator density_gradient_operator_;
     /// ∇ρ of the density seen, per spin channel, filled the first time it is asked for.
     std::vector<ExchangeCorrelationEvaluationVectorField> density_gradient_by_spin_;
+    const PlanewaveCoreKineticEnergyDensity& core_kinetic_energy_density_;
+    /**
+     * The part of V_xc only the valence density feels, averaged over spin, on
+     * the owned grid points; empty until a core τ hands one back.
+     */
+    std::vector<Real> valence_only_potential_;
 };
 
 } // namespace q3

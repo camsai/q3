@@ -68,6 +68,14 @@ struct NormConservingPlanewaveKohnShamSCFState : public PlanewaveKohnShamSCFStat
      */
     std::vector<Matrix<Real>> projector_overlap_coefficients_by_spin;
 
+    /**
+     * ∂E_xc/∂ρ_core at convergence, spin-averaged, in G-space: the potential the
+     * force and stress of a nonlinear core correction contract the core charge
+     * with. Equal to `exchange_correlation_potential_g` unless the functional
+     * reads the kinetic energy density (EffectivePotentialResult says why).
+     */
+    std::vector<Complex> core_charge_exchange_correlation_potential_g;
+
     /// DFT+U (Hubbard) resolved manifolds at convergence; empty means no correction is active.
     std::vector<HubbardManifold> hubbard_manifolds;
     /**

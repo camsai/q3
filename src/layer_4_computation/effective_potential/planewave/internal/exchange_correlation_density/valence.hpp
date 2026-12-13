@@ -89,6 +89,12 @@ class ValencePlanewaveExchangeCorrelationDensity : public PlanewaveExchangeCorre
         const std::vector<Real>& /*derivative*/,
         ExchangeCorrelationEvaluation& /*evaluation*/) override {}
 
+    /// V_xc itself: with no share of τ, any added charge feels what the valence density does.
+    [[nodiscard]] std::vector<Complex> core_charge_potential_g(
+        const std::vector<Complex>& exchange_correlation_potential_g) const override {
+        return exchange_correlation_potential_g;
+    }
+
   private:
     const std::vector<std::vector<Real>>& charge_density_real_;
     int number_of_spin_components_;

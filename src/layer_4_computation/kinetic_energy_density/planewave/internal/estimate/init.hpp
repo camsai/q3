@@ -36,6 +36,19 @@ class PlanewaveKineticEnergyDensityEstimate {
      * holds through ⟨ψ|H_τ|ψ⟩. Refused by an estimate made before any orbitals.
      */
     [[nodiscard]] virtual const std::vector<std::vector<Real>>& orbital_values() const = 0;
+
+    /**
+     * How far `later_orbital_values_by_spin`, the τ of the next set of orbitals,
+     * is from the τ of this estimate's own, in Rydberg
+     * (kinetic_energy_density_residual()), weighted by
+     * `kinetic_potential_by_spin`, the v_τ the later orbitals were solved in.
+     * An estimate made before any orbitals has nothing to compare with and
+     * reports unmeasured_kinetic_energy_density_residual: one set of orbitals
+     * cannot show that τ is stationary.
+     */
+    [[nodiscard]] virtual Real
+    residual_of(const std::vector<std::vector<Real>>& later_orbital_values_by_spin,
+                const std::vector<std::vector<Real>>& kinetic_potential_by_spin) const = 0;
 };
 
 } // namespace q3

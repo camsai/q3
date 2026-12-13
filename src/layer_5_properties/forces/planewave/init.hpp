@@ -155,10 +155,11 @@ struct ForceCalculator {
 
   private:
     /**
-     * −∂E_xc/∂R_a: the force a functional organised around atoms exerts at a
-     * fixed density, beside the Hellmann-Feynman terms. A functional of the
-     * density alone has no such term, so neither the sum nor the record below
-     * has anything to add.
+     * −∂E_xc/∂R_a: the force exchange-correlation exerts at a fixed density,
+     * beside the Hellmann-Feynman terms, from a functional organised around
+     * atoms or from the core's τ that moves with its atoms under a functional
+     * that reads τ. A functional of the density alone has no such term, so
+     * neither the sum nor the record below has anything to add.
      */
     [[nodiscard]] static std::optional<std::vector<Vector3D>>
     exchange_correlation_forces(const std::optional<std::vector<Vector3D>>& position_derivative) {

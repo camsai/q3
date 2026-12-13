@@ -77,8 +77,8 @@ class NormConservingPlanewaveForceCalculator {
                 planewave_basis_,
                 scf_state_.quantum_system().pseudopotential_basis(),
                 structure_factor_calculator_);
-            core_correction_forces =
-                core_correction_calculator.compute(scf_state_.exchange_correlation_potential_g);
+            core_correction_forces = core_correction_calculator.compute(
+                scf_state_.core_charge_exchange_correlation_potential_g);
         }
 
         // 4. Augmentation force — zero for NC, nonzero for USPP

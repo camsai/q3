@@ -33,6 +33,16 @@ struct EffectivePotentialResult {
      */
     std::vector<std::vector<Complex>> total_potential_g_by_spin;
     std::vector<Complex> exchange_correlation_potential_g;
+    /**
+     * ∂E_xc/∂ρ_core, spin-averaged, in G-space: what a charge added to the
+     * density exchange-correlation sees feels at a fixed valence density and
+     * fixed orbitals. The force and stress of a nonlinear core correction
+     * contract the core charge with this, not with V_xc above. The two are the
+     * same unless the functional reads the kinetic energy density and there is
+     * a core charge, whose share of τ depends on the valence density alone in
+     * part (CoreCorrectedPlanewaveExchangeCorrelationDensity).
+     */
+    std::vector<Complex> core_charge_exchange_correlation_potential_g;
     Real hartree_energy = 0.0;
     Real exchange_correlation_energy = 0.0;
     Real exchange_correlation_potential_energy = 0.0;

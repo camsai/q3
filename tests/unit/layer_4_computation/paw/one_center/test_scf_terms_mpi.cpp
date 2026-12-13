@@ -13,10 +13,12 @@
 
 #include "layer_0_core/execution/mpi.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/libxc.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/pointwise.hpp"
 #include "layer_4_computation/paw/one_center/scf_terms.hpp"
 #include "utils/mixed_species_one_center_case.hpp"
 
 #include <gtest/gtest.h>
+#include <memory>
 #include <vector>
 
 namespace q3 {
@@ -28,7 +30,10 @@ void expect_ranks_agree_with_one_process(int number_of_spins, bool pooled) {
     int number_of_atoms = mixed_case.crystal.number_of_atoms();
 
     paw_one_center::PawOneCenterTerms reference_terms;
-    reference_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    reference_terms.build(
+        mixed_case.crystal,
+        mixed_case.pseudopotential_set,
+        std::make_unique<paw_one_center::PointwiseOneCenterAtomTerms>(functional));
     auto occupancies = mixed_case.occupancies_by_spin(reference_terms, number_of_spins);
     auto occupancy_pointers = test_support::MixedSpeciesOneCenterCase::pointers_to(occupancies);
     int row_capacity = mixed_case.row_capacity(reference_terms);
@@ -44,7 +49,10 @@ void expect_ranks_agree_with_one_process(int number_of_spins, bool pooled) {
 
     paw_one_center::PawOneCenterTerms distributed_terms;
     distributed_terms.distribute_atoms_over(policy);
-    distributed_terms.build(mixed_case.crystal, mixed_case.pseudopotential_set, functional);
+    distributed_terms.build(
+        mixed_case.crystal,
+        mixed_case.pseudopotential_set,
+        std::make_unique<paw_one_center::PointwiseOneCenterAtomTerms>(functional));
     distributed_terms.update_by_spin(mixed_case.crystal, occupancy_pointers, row_capacity);
 
     EXPECT_EQ(distributed_terms.energy(), reference_terms.energy());

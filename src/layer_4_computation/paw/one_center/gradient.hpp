@@ -18,59 +18,72 @@
  * Endpoint care: scalar-relativistic partial waves behave as r^γ with
  * non-integer γ toward the origin, so a radial derivative that assumes
  * polynomial behaviour there is wrong for these datasets specifically. The
- * scheme below differentiates in index space on the logarithmic grid — where
- * r^γ becomes a smooth exponential — and the gate differentiates the datasets'
- * own partial waves rather than only analytic test functions.
+ * radial derivative here differentiates in index space on the logarithmic grid
+ * (derivative_in_index_space()), where r^γ becomes a smooth exponential, and
+ * the gate differentiates the datasets' own partial waves rather than only
+ * analytic test functions.
+ *
+ * The channels and products every one-center evaluation of a gradient builds
+ * on are here too, so the GGA routines (energy.hpp) and the meta-GGA ones
+ * (atom_terms/meta_gga.hpp) take them from one place: the true density
+ * channels with a share of the spherical core, their radial derivatives, and
+ * the dot product of two channels' gradients.
  */
 
 #include <array>
 #include <cmath>
 #include <vector>
 
+#include "layer_0_core/math/differentiation/index_space.hpp"
 #include "layer_0_core/math/spherical/harmonics.hpp"
+#include "layer_0_core/types/constants.hpp"
 #include "layer_0_core/types/init.hpp"
 #include "layer_4_computation/paw/one_center/angular_grid.hpp"
 
 namespace q3 {
 namespace paw_one_center {
 
-/**
- * df/dr on a non-uniform grid, by five-point central differences in index
- * space divided by dr/di.
- *
- * Differentiating in index space is what makes this safe on a logarithmic
- * mesh: a power law r^γ is an exponential in the index, so the stencil sees a
- * smooth function even where the density itself has a cusp-like profile.
- */
-inline std::vector<Real> radial_derivative(const std::vector<Real>& values,
-                                           const std::vector<Real>& measures,
-                                           int mesh_size) {
-    std::vector<Real> derivative(mesh_size, 0.0);
-    if (mesh_size < 5)
-        return derivative;
-
-    for (int index = 2; index < mesh_size - 2; index++) {
-        Real index_derivative = (values[index - 2] - 8.0 * values[index - 1] +
-                                 8.0 * values[index + 1] - values[index + 2]) /
-                                12.0;
-        derivative[index] = index_derivative / measures[index];
+/// The true density channels f_lm(r) = u_lm(r)/r² of r-weighted channels u_lm, [lm][point].
+inline std::vector<std::vector<Real>>
+true_density_channels(const std::vector<std::vector<Real>>& density_channels,
+                      const std::vector<Real>& radial_grid,
+                      int mesh_size) {
+    int number_of_lm = static_cast<int>(density_channels.size());
+    std::vector<std::vector<Real>> channel_values(number_of_lm, std::vector<Real>(mesh_size, 0.0));
+    for (int lm = 0; lm < number_of_lm; lm++) {
+        for (int point = 0; point < mesh_size; point++) {
+            Real radius = radial_grid[point];
+            channel_values[lm][point] = density_channels[lm][point] / (radius * radius);
+        }
     }
-    // One-sided fourth-order stencils at the four boundary points.
-    auto forward = [&](int index) {
-        return (-25.0 * values[index] + 48.0 * values[index + 1] - 36.0 * values[index + 2] +
-                16.0 * values[index + 3] - 3.0 * values[index + 4]) /
-               12.0;
-    };
-    auto backward = [&](int index) {
-        return (25.0 * values[index] - 48.0 * values[index - 1] + 36.0 * values[index - 2] -
-                16.0 * values[index - 3] + 3.0 * values[index - 4]) /
-               12.0;
-    };
-    derivative[0] = forward(0) / measures[0];
-    derivative[1] = forward(1) / measures[1];
-    derivative[mesh_size - 1] = backward(mesh_size - 1) / measures[mesh_size - 1];
-    derivative[mesh_size - 2] = backward(mesh_size - 2) / measures[mesh_size - 2];
-    return derivative;
+    return channel_values;
+}
+
+/**
+ * Add `share` of a spherical core density ρ_c(r), given on the whole radial
+ * mesh, to the L = 0 true density channel: f_00 += share · ρ_c · √(4π), the
+ * √(4π) being 1/Y_00. The core is spherical, so it enters no other channel.
+ */
+inline void add_spherical_core_share(std::vector<std::vector<Real>>& channel_values,
+                                     const std::vector<Real>& core_density,
+                                     Real share,
+                                     int mesh_size) {
+    const Real inverse_y00 = std::sqrt(constants::four_pi);
+    for (int point = 0; point < mesh_size; point++)
+        channel_values[0][point] += share * core_density[point] * inverse_y00;
+}
+
+/// df_lm/dr of every channel, [lm][point], each taken in index space (derivative_in_index_space()).
+inline std::vector<std::vector<Real>>
+radial_derivatives_of_channels(const std::vector<std::vector<Real>>& channel_values,
+                               const std::vector<Real>& radial_grid_derivative,
+                               int mesh_size) {
+    int number_of_lm = static_cast<int>(channel_values.size());
+    std::vector<std::vector<Real>> channel_derivatives(number_of_lm);
+    for (int lm = 0; lm < number_of_lm; lm++)
+        channel_derivatives[lm] =
+            derivative_in_index_space(channel_values[lm], radial_grid_derivative, mesh_size);
+    return channel_derivatives;
 }
 
 /**
@@ -169,6 +182,15 @@ build_gradient_at_radius(const std::vector<Real>& channel_values,
                                          tangential[2] * tangential[2];
     }
     return result;
+}
+
+/// ∇ρ_a · ∇ρ_b in one direction, from two channels' radial and tangential parts.
+inline Real
+gradient_dot_product(const GradientAtRadius& first, const GradientAtRadius& second, int angle) {
+    Real product = first.radial_component[angle] * second.radial_component[angle];
+    for (int axis = 0; axis < 3; axis++)
+        product += first.tangential[angle][axis] * second.tangential[angle][axis];
+    return product;
 }
 
 } // namespace paw_one_center

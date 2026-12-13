@@ -14,9 +14,10 @@
  * applies the chain rule and pushes the result into the potential. The energy
  * and gradients come back in Hartree and are converted to Rydberg here, once.
  *
- * It has no point-by-point form (XCFunctional::pointwise() refuses). PAW
- * datasets need one for their one-center terms, so such a run stops with that
- * message. The stress tensor needs that form too, or a strain
+ * It has no pointwise form (XCFunctional::pointwise() refuses, and
+ * give_pointwise_form_to() hands a receiver none). PAW datasets need one for
+ * their one-center terms, so such a run stops there, with the one-center
+ * terms' refusal. The stress tensor needs the form too, or a strain
  * derivative, which no feature builder computes yet: the run skips it, with the
  * reason XCFunctional::missing_stress_term() gives.
  */

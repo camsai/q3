@@ -7,6 +7,7 @@
 
 #include "layer_0_core/types/constants.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/thomas_fermi_weizsaecker.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/von_weizsaecker.hpp"
 #include "utils/converged_silicon.hpp"
 
@@ -70,4 +71,16 @@ TEST(ThomasFermiWeizsaeckerPlanewaveKineticEnergyDensityEstimate, HasNoOrbitalVa
     const ThomasFermiWeizsaeckerPlanewaveKineticEnergyDensityEstimate estimate(
         silicon.planewave().planewave_basis(), silicon.crystal_structure);
     EXPECT_THROW((void)estimate.orbital_values(), std::logic_error);
+}
+
+/// With no orbitals of its own, the estimate cannot call a first set of orbitals stationary.
+TEST(ThomasFermiWeizsaeckerPlanewaveKineticEnergyDensityEstimate,
+     ReportsTheFirstOrbitalsAsUnconverged) {
+    const ConvergedSilicon silicon(1);
+    const PlanewaveBasis& basis = silicon.planewave().planewave_basis();
+    const ThomasFermiWeizsaeckerPlanewaveKineticEnergyDensityEstimate estimate(
+        basis, silicon.crystal_structure);
+    const std::vector<std::vector<Real>> field{
+        std::vector<Real>(static_cast<std::size_t>(basis.fft_rho().total_grid_points()), 0.1)};
+    EXPECT_EQ(estimate.residual_of(field, field), unmeasured_kinetic_energy_density_residual);
 }

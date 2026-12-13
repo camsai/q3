@@ -9,6 +9,9 @@
  *
  *   orbitals_changed(ρ)                a diagonalization produced new orbitals, whose
  *                                      density is ρ; τ is stale
+ *   residual()                         how far the orbitals' τ moved at the last
+ *                                      orbitals_changed(): the cycle is not converged
+ *                                      while it is above the threshold
  *   begin_evaluation()                 a new potential is about to be built; forget the
  *                                      old ∂e/∂τ
  *   hand_kinetic_potential_to(solver)  give the solver v_τ of one spin channel
@@ -61,6 +64,18 @@ class PlanewaveKineticEnergyDensitySource
      */
     virtual void
     orbitals_changed(const std::vector<std::vector<Real>>& orbital_density_by_spin) = 0;
+
+    /**
+     * How far the orbitals' τ moved between the last two orbitals_changed()
+     * calls, in Rydberg and second order in the change, so that it is compared
+     * with the same threshold as the density residual
+     * (kinetic_energy_density_residual() says how it is measured and why). τ is
+     * not mixed and v_τ lags it by one diagonalization, so a small density
+     * residual does not show that τ is stationary; this does. Zero for a source
+     * whose τ cannot move, and unmeasured_kinetic_energy_density_residual until
+     * two sets of orbitals have been seen.
+     */
+    [[nodiscard]] virtual Real residual() const = 0;
 
     /// Start a new evaluation of the functional: discard the previous ∂e/∂τ.
     virtual void begin_evaluation() = 0;

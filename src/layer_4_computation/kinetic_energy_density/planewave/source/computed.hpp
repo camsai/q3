@@ -24,10 +24,23 @@
  * exactly as they give an incomplete density, and it is completed the same
  * way, by the run's PlanewaveBrillouinZoneSumSymmetrizer.
  *
+ * τ is not mixed, and the v_τ in the Hamiltonian is the one the functional
+ * returned for the τ of the diagonalization before, so the density residual
+ * alone cannot show that the cycle is converged. Each orbitals_changed()
+ * therefore measures how far the orbitals' τ moved since the one before it
+ * (kinetic_energy_density_residual()), weighted by the v_τ these orbitals were
+ * solved in, and residual() reports it for the cycle's convergence test.
+ *
  * Two different τ are therefore kept. The orbitals' own, unadjusted, is what
  * the band energy contains through ⟨ψ|H_τ|ψ⟩ and so what potential_energy()
  * integrates. The adjusted one is what the functional reads, and is rebuilt for
  * every evaluation, because the density it is adjusted to changes between them.
+ *
+ * Which density τ is made consistent with is consistency_density()'s to say:
+ * here the density of the orbitals themselves, which a norm-conserving run's
+ * valence density is. A run whose valence density is not a density of
+ * orbitals alone overrides it
+ * (CoreCorrectedComputedPlanewaveKineticEnergyDensitySource).
  */
 
 #include <cstddef>
@@ -48,6 +61,7 @@
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/init.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/thomas_fermi_weizsaecker.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/internal/estimate/von_weizsaecker_shifted.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
 
 namespace q3 {
@@ -80,7 +94,7 @@ class ComputedPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
     /// τ of one spin channel for the functional, consistent with the current density.
     [[nodiscard]] const std::vector<Real>& values(int spin_index) const override {
         if (values_by_spin_.empty()) {
-            values_by_spin_ = estimate_->values_for(charge_density_by_spin_);
+            values_by_spin_ = estimate_->values_for(consistency_density(charge_density_by_spin_));
         }
         return values_by_spin_[static_cast<std::size_t>(spin_index)];
     }
@@ -114,9 +128,18 @@ class ComputedPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
         std::vector<std::vector<Real>> orbital_values_by_spin = accumulator.accumulate(
             quantum_system_.number_of_bands(), static_cast<int>(charge_density_by_spin_.size()));
         brillouin_zone_sum_symmetrizer_.sum_over_pools_and_symmetrize(orbital_values_by_spin);
+        residual_ = residual_against_previous_orbitals(orbital_values_by_spin);
         estimate_ = std::make_unique<VonWeizsaeckerShiftedPlanewaveKineticEnergyDensityEstimate>(
-            std::move(orbital_values_by_spin), orbital_density_by_spin, basis_, crystal_structure_);
+            std::move(orbital_values_by_spin),
+            consistency_density(orbital_density_by_spin),
+            basis_,
+            crystal_structure_);
         values_by_spin_.clear();
+    }
+
+    /// How far the orbitals' τ moved at the last orbitals_changed(), in Rydberg.
+    [[nodiscard]] Real residual() const override {
+        return residual_;
     }
 
     /// Forget the v_τ of the previous evaluation, and the τ adjusted to its density.
@@ -173,6 +196,21 @@ class ComputedPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
             std::move(kinetic_energy_density_by_spin));
     }
 
+  protected:
+    /**
+     * The density whose von Weizsäcker value τ is made consistent with, for
+     * the valence density `valence_by_spin` (the mixed one a functional is
+     * about to be evaluated at, or the orbitals' own): that density itself.
+     * The estimates divide by it, so it has to be a density that stays
+     * positive wherever the functional is evaluated, as a density of orbitals
+     * does. Asked once per evaluation and once per set of orbitals, so the
+     * copy it returns costs nothing beside building τ.
+     */
+    [[nodiscard]] virtual std::vector<std::vector<Real>>
+    consistency_density(const std::vector<std::vector<Real>>& valence_by_spin) const {
+        return valence_by_spin;
+    }
+
   private:
     /**
      * v_τ of the last evaluation, [spin][grid point]. Asked for only after the
@@ -188,6 +226,22 @@ class ComputedPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
         return derivative_by_spin_;
     }
 
+    /**
+     * The residual of `orbital_values_by_spin`, the τ of the orbitals just
+     * reported, against the τ of the orbitals before them, weighted by the v_τ
+     * of the last evaluation: the one in the Hamiltonian these orbitals were
+     * solved with. Unmeasured when either is missing -- before a second
+     * set of orbitals (the estimate says so), or when no functional has returned
+     * a v_τ yet -- since then nothing shows τ to be stationary.
+     */
+    [[nodiscard]] Real residual_against_previous_orbitals(
+        const std::vector<std::vector<Real>>& orbital_values_by_spin) const {
+        if (derivative_by_spin_.empty()) {
+            return unmeasured_kinetic_energy_density_residual;
+        }
+        return estimate_->residual_of(orbital_values_by_spin, derivative_by_spin_);
+    }
+
     const PlanewaveBasis& basis_;
     const Crystal& crystal_structure_;
     const KPointsGrid& kpoint_grid_;
@@ -199,6 +253,8 @@ class ComputedPlanewaveKineticEnergyDensitySource : public PlanewaveKineticEnerg
     /// τ per spin as the functional reads it; empty until built for the current evaluation.
     mutable std::vector<std::vector<Real>> values_by_spin_;
     std::vector<std::vector<Real>> derivative_by_spin_;
+    /// The change of the orbitals' τ at the last orbitals_changed(); unconverged until measured.
+    Real residual_{unmeasured_kinetic_energy_density_residual};
 };
 
 } // namespace q3

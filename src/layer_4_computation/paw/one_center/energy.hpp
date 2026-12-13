@@ -36,6 +36,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 #include "layer_0_core/math/spherical/harmonics.hpp"
@@ -132,6 +133,61 @@ struct OneCenterBranch {
         return !gradient_radial_weight_lm.empty();
     }
 };
+
+/**
+ * The Hartree potential of a branch's whole density, and its energy.
+ *
+ * Hartree is linear and separates per lm channel, so each channel is solved
+ * exactly on the radial grid (radial_poisson.hpp). It is a functional of the
+ * total density alone, so a spin-polarized branch hands it n↑ + n↓
+ * (sum_over_spin_channels()).
+ *
+ * @param density_channels   u_lm(r) = r² ρ_lm(r) of the whole density
+ * @param hartree_potential  out, [lm][radial point]
+ * @return the Hartree energy of that density
+ */
+inline Real solve_one_center_hartree(const PawPseudopotential& pseudopotential,
+                                     const std::vector<std::vector<Real>>& density_channels,
+                                     std::vector<std::vector<Real>>& hartree_potential) {
+    int mesh_size = pseudopotential.mesh_size;
+    int number_of_lm = static_cast<int>(density_channels.size());
+    hartree_potential.assign(number_of_lm, std::vector<Real>());
+    for (int lm = 0; lm < number_of_lm; lm++) {
+        solve_radial_hartree(angular_momentum_of_lm(lm),
+                             pseudopotential.radial_grid,
+                             pseudopotential.radial_grid_derivative,
+                             density_channels[lm],
+                             mesh_size,
+                             hartree_potential[lm]);
+    }
+    return radial_hartree_energy(
+        hartree_potential, density_channels, pseudopotential.radial_grid_derivative, mesh_size);
+}
+
+/// u_lm summed over the spin channels, [lm][radial point]: the first channel plus the others.
+inline std::vector<std::vector<Real>>
+sum_over_spin_channels(const std::vector<const std::vector<std::vector<Real>>*>& channels_by_spin) {
+    std::vector<std::vector<Real>> total = *channels_by_spin[0];
+    for (std::size_t spin = 1; spin < channels_by_spin.size(); spin++)
+        for (std::size_t lm = 0; lm < total.size(); lm++)
+            for (std::size_t point = 0; point < total[lm].size(); point++)
+                total[lm][point] += (*channels_by_spin[spin])[lm][point];
+    return total;
+}
+
+/// v_H + v_xc, [lm][radial point]: the potential D_ij's local term integrates against.
+inline std::vector<std::vector<Real>>
+add_potentials(const std::vector<std::vector<Real>>& hartree_potential,
+               const std::vector<std::vector<Real>>& exchange_correlation_potential,
+               int mesh_size) {
+    int number_of_lm = static_cast<int>(hartree_potential.size());
+    std::vector<std::vector<Real>> potential_lm(number_of_lm, std::vector<Real>(mesh_size, 0.0));
+    for (int lm = 0; lm < number_of_lm; lm++)
+        for (int point = 0; point < mesh_size; point++)
+            potential_lm[lm][point] =
+                hartree_potential[lm][point] + exchange_correlation_potential[lm][point];
+    return potential_lm;
+}
 
 /// Both branches, kept separate so a gate failure can be localized.
 struct OneCenterEnergy {
@@ -240,28 +296,13 @@ inline void compute_one_center_xc_gradient_corrected(
     int number_of_lm = static_cast<int>(density_channels.size());
     int number_of_angles = static_cast<int>(angular_grid.size());
 
-    /**
-     * The true density channels f_lm = u_lm/r², and their radial derivatives.
-     * The core is spherical, so it enters only the L = 0 channel — through
-     * Y_00, hence the √(4π).
-     */
-    std::vector<std::vector<Real>> channel_values(number_of_lm, std::vector<Real>(mesh_size, 0.0));
-    for (int lm = 0; lm < number_of_lm; lm++) {
-        for (int point = 0; point < mesh_size; point++) {
-            Real radius = radial_grid[point];
-            channel_values[lm][point] = density_channels[lm][point] / (radius * radius);
-        }
-    }
-    if (!core_density.empty()) {
-        const Real inverse_y00 = std::sqrt(constants::four_pi);
-        for (int point = 0; point < mesh_size; point++)
-            channel_values[0][point] += core_density[point] * inverse_y00;
-    }
-
-    std::vector<std::vector<Real>> channel_derivatives(number_of_lm);
-    for (int lm = 0; lm < number_of_lm; lm++)
-        channel_derivatives[lm] =
-            radial_derivative(channel_values[lm], radial_grid_derivative, mesh_size);
+    // The true density channels with the spherical core in L = 0, and their radial derivatives.
+    std::vector<std::vector<Real>> channel_values =
+        true_density_channels(density_channels, radial_grid, mesh_size);
+    if (!core_density.empty())
+        add_spherical_core_share(channel_values, core_density, 1.0, mesh_size);
+    std::vector<std::vector<Real>> channel_derivatives =
+        radial_derivatives_of_channels(channel_values, radial_grid_derivative, mesh_size);
 
     potential_lm.assign(number_of_lm, std::vector<Real>(mesh_size, 0.0));
     radial_weight_lm.assign(number_of_lm, std::vector<Real>(mesh_size, 0.0));
@@ -460,29 +501,16 @@ inline void compute_one_center_xc_gradient_corrected_spin(
     int number_of_angles = static_cast<int>(angular_grid.size());
 
     // f_lm = u_lm/r² per spin, with half the spherical core in each L = 0 channel.
-    std::vector<std::vector<std::vector<Real>>> channel_values(
-        2, std::vector<std::vector<Real>>(number_of_lm, std::vector<Real>(mesh_size, 0.0)));
+    std::vector<std::vector<std::vector<Real>>> channel_values(2);
+    std::vector<std::vector<std::vector<Real>>> channel_derivatives(2);
     for (int spin = 0; spin < 2; spin++) {
-        for (int lm = 0; lm < number_of_lm; lm++) {
-            for (int point = 0; point < mesh_size; point++) {
-                Real radius = radial_grid[point];
-                channel_values[spin][lm][point] =
-                    density_channels_by_spin[spin][lm][point] / (radius * radius);
-            }
-        }
-        if (!core_density.empty()) {
-            const Real inverse_y00 = std::sqrt(constants::four_pi);
-            for (int point = 0; point < mesh_size; point++)
-                channel_values[spin][0][point] += 0.5 * core_density[point] * inverse_y00;
-        }
+        channel_values[spin] =
+            true_density_channels(density_channels_by_spin[spin], radial_grid, mesh_size);
+        if (!core_density.empty())
+            add_spherical_core_share(channel_values[spin], core_density, 0.5, mesh_size);
+        channel_derivatives[spin] =
+            radial_derivatives_of_channels(channel_values[spin], radial_grid_derivative, mesh_size);
     }
-
-    std::vector<std::vector<std::vector<Real>>> channel_derivatives(
-        2, std::vector<std::vector<Real>>(number_of_lm));
-    for (int spin = 0; spin < 2; spin++)
-        for (int lm = 0; lm < number_of_lm; lm++)
-            channel_derivatives[spin][lm] =
-                radial_derivative(channel_values[spin][lm], radial_grid_derivative, mesh_size);
 
     auto empty_by_spin = [&]() {
         return std::vector<std::vector<std::vector<Real>>>(
@@ -528,10 +556,7 @@ inline void compute_one_center_xc_gradient_corrected_spin(
 
             sigma_uu[angle] = gradient[0].gradient_squared[angle];
             sigma_dd[angle] = gradient[1].gradient_squared[angle];
-            Real cross = gradient[0].radial_component[angle] * gradient[1].radial_component[angle];
-            for (int axis = 0; axis < 3; axis++)
-                cross += gradient[0].tangential[angle][axis] * gradient[1].tangential[angle][axis];
-            sigma_ud[angle] = cross;
+            sigma_ud[angle] = gradient_dot_product(gradient[0], gradient[1], angle);
         }
 
         functional.compute_gradient_corrected_spin(density_up,
@@ -621,17 +646,9 @@ inline OneCenterEnergy compute_one_center_energy(
                             bool subtract_core_exchange_correlation) {
         OneCenterBranch branch;
 
-        std::vector<std::vector<Real>> hartree_potential(number_of_lm);
-        for (int lm = 0; lm < number_of_lm; lm++) {
-            solve_radial_hartree(angular_momentum_of_lm(lm),
-                                 pseudopotential.radial_grid,
-                                 pseudopotential.radial_grid_derivative,
-                                 channels[lm],
-                                 mesh_size,
-                                 hartree_potential[lm]);
-        }
-        branch.hartree_energy = radial_hartree_energy(
-            hartree_potential, channels, pseudopotential.radial_grid_derivative, mesh_size);
+        std::vector<std::vector<Real>> hartree_potential;
+        branch.hartree_energy =
+            solve_one_center_hartree(pseudopotential, channels, hartree_potential);
 
         std::vector<std::vector<Real>> xc_potential;
         if (harmonic_gradients != nullptr) {
@@ -703,13 +720,7 @@ inline OneCenterEnergy compute_one_center_energy(
             branch.xc_energy -= core_only_energy;
         }
 
-        branch.potential_lm.assign(number_of_lm, std::vector<Real>(mesh_size, 0.0));
-        for (int lm = 0; lm < number_of_lm; lm++) {
-            for (int point = 0; point < mesh_size; point++) {
-                branch.potential_lm[lm][point] =
-                    hartree_potential[lm][point] + xc_potential[lm][point];
-            }
-        }
+        branch.potential_lm = add_potentials(hartree_potential, xc_potential, mesh_size);
         return branch;
     };
 
@@ -756,22 +767,11 @@ inline std::vector<OneCenterEnergy> compute_one_center_energy_spin(
                             bool subtract_core_exchange_correlation,
                             OneCenterBranch& branch_up,
                             OneCenterBranch& branch_down) {
-        std::vector<std::vector<Real>> total(number_of_lm, std::vector<Real>(mesh_size, 0.0));
-        for (int lm = 0; lm < number_of_lm; lm++)
-            for (int point = 0; point < mesh_size; point++)
-                total[lm][point] = channels_up[lm][point] + channels_down[lm][point];
-
-        std::vector<std::vector<Real>> hartree_potential(number_of_lm);
-        for (int lm = 0; lm < number_of_lm; lm++) {
-            solve_radial_hartree(angular_momentum_of_lm(lm),
-                                 pseudopotential.radial_grid,
-                                 pseudopotential.radial_grid_derivative,
-                                 total[lm],
-                                 mesh_size,
-                                 hartree_potential[lm]);
-        }
-        branch_up.hartree_energy = radial_hartree_energy(
-            hartree_potential, total, pseudopotential.radial_grid_derivative, mesh_size);
+        std::vector<std::vector<Real>> hartree_potential;
+        branch_up.hartree_energy =
+            solve_one_center_hartree(pseudopotential,
+                                     sum_over_spin_channels({&channels_up, &channels_down}),
+                                     hartree_potential);
         branch_down.hartree_energy = 0.0;
 
         std::vector<std::vector<std::vector<Real>>> density_by_spin{channels_up, channels_down};
@@ -859,14 +859,10 @@ inline std::vector<OneCenterEnergy> compute_one_center_energy_spin(
             branch_up.xc_energy -= core_only_energy;
         }
 
-        for (int spin = 0; spin < 2; spin++) {
-            OneCenterBranch& branch = spin == 0 ? branch_up : branch_down;
-            branch.potential_lm.assign(number_of_lm, std::vector<Real>(mesh_size, 0.0));
-            for (int lm = 0; lm < number_of_lm; lm++)
-                for (int point = 0; point < mesh_size; point++)
-                    branch.potential_lm[lm][point] =
-                        hartree_potential[lm][point] + xc_potential_by_spin[spin][lm][point];
-        }
+        branch_up.potential_lm =
+            add_potentials(hartree_potential, xc_potential_by_spin[0], mesh_size);
+        branch_down.potential_lm =
+            add_potentials(hartree_potential, xc_potential_by_spin[1], mesh_size);
     };
 
     build_branch(densities_by_spin[0].all_electron,

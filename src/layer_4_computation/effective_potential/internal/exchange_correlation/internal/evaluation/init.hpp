@@ -16,10 +16,12 @@
  *  - derivatives to *push*: add_density_derivative() and
  *    add_density_gradient_derivative(). The representation folds each into the
  *    potential the way it must (the gradient term is a divergence, which a
- *    plane-wave implementation takes in reciprocal space). A functional
- *    organised around atoms also pushes add_position_derivative(), the
- *    dependence of its energy on where the atoms are at a fixed density, which
- *    the forces take beside their usual terms.
+ *    plane-wave implementation takes in reciprocal space). Whatever the
+ *    energy depends on beyond the density, through where the atoms are,
+ *    pushes add_position_derivative(), which the forces take beside their
+ *    usual terms: a functional organised around atoms, and the core's τ that
+ *    a density with a pseudized core hands a functional reading τ, which
+ *    moves with its atoms.
  *
  *  - integrate_pointwise(): the service a point-by-point functional uses instead
  *    of the two above. The representation knows how to walk its own points and
@@ -105,8 +107,9 @@ class ExchangeCorrelationEvaluation {
      * Add ∂E/∂R_a (Rydberg per bohr), one entry per atom of atomic_positions():
      * how the energy depends on the atoms' positions at a fixed density. A
      * functional of the density alone has no such term and never calls this;
-     * one whose features are laid out around the atoms does, and the force on
-     * an atom takes minus the total.
+     * one whose features are laid out around the atoms does, and so does the
+     * core's τ a density with a pseudized core carries, for a functional that
+     * reads τ. The force on an atom takes minus the total.
      */
     virtual void add_position_derivative(const std::vector<Vector3D>& derivative) = 0;
 };

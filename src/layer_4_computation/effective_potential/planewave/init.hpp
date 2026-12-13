@@ -12,8 +12,9 @@
  *
  * The density exchange-correlation acts on is built by the virtual method
  * build_exchange_correlation_density(): the valence density here, and in the
- * norm-conserving subclass the valence density plus any core charge its
- * pseudopotentials carry (see create_planewave_exchange_correlation_density()).
+ * pseudopotential subclass (PseudopotentialPlanewaveEffectivePotentialCalculator,
+ * which every kind of dataset runs with) the valence density plus the core
+ * charge the datasets carry (see create_planewave_exchange_correlation_density()).
  */
 
 #include <cmath>
@@ -124,6 +125,9 @@ class PlanewaveEffectivePotentialCalculator {
                                      number_of_spin_components,
                                      local_ionic_potential_g,
                                      output);
+        output.core_charge_exchange_correlation_potential_g =
+            exchange_correlation_density->core_charge_potential_g(
+                output.exchange_correlation_potential_g);
         return output;
     }
 
@@ -136,6 +140,12 @@ class PlanewaveEffectivePotentialCalculator {
      * density it sees is built exactly as in compute(), core charge included;
      * `kinetic_energy_density` supplies τ and receives whatever ∂e/∂τ the
      * functional returns. The potential the functional pushes is discarded.
+     *
+     * The core charge carries the τ this calculator was built with, which
+     * follows the run's own functional: a calculator with a core charge, built
+     * for a functional that does not read τ, refuses one that does here
+     * (NullPlanewaveCoreKineticEnergyDensity), and a functional of τ is
+     * evaluated on a calculator built for one.
      */
     [[nodiscard]] Real evaluate_exchange_correlation_energy(
         const XCFunctional& functional,

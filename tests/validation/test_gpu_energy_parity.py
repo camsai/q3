@@ -66,6 +66,7 @@ CU_EXAMPLE_DIRECTORY = EXAMPLES_DIRECTORY / "total_energy--metal--copper"
 FE_EXAMPLE_DIRECTORY = EXAMPLES_DIRECTORY / "total_energy--metal--magnetic--iron"
 NI_EXAMPLE_DIRECTORY = EXAMPLES_DIRECTORY / "total_energy--metal--magnetic--nickel"
 CR_EXAMPLE_DIRECTORY = EXAMPLES_DIRECTORY / "total_energy--metal--magnetic--chromium"
+DIAMOND_EXAMPLE_DIRECTORY = EXAMPLES_DIRECTORY / "total_energy--insulator--diamond"
 
 GAMMA_ONLY_OVERLAY = {"method": {"scf": {"kgrid": {"dimensions": [1, 1, 1], "shifts": [0, 0, 0]}}}}
 
@@ -89,6 +90,13 @@ SPIN_AND_SMEARING_PARITY_CASES = [
     ("fe_bcc_fm_lsda", FE_EXAMPLE_DIRECTORY / "nc.yml", None, "fe_nc"),
     ("ni_fcc_fm_lsda", NI_EXAMPLE_DIRECTORY / "nc.yml", None, "ni_nc"),
     ("cr_bcc_afm_lsda", CR_EXAMPLE_DIRECTORY / "nc.yml", None, "cr_afm_nc"),
+]
+
+# A functional that reads the kinetic energy density, with a PAW dataset: r2SCAN on
+# diamond. Listed apart so that a regression in what a meta-GGA adds to a PAW run is
+# told from one in PAW itself (si_paw_2x2x2 above).
+KINETIC_ENERGY_DENSITY_PARITY_CASES = [
+    ("c_paw_r2scan", DIAMOND_EXAMPLE_DIRECTORY / "paw_r2scan.yml", None, "c_paw_r2scan"),
 ]
 
 DETERMINISTIC_FFT_PLANNING_OVERLAY = {"control": {"use_deterministic_fft_planning": True}}
@@ -115,7 +123,9 @@ serial binary and the rest of the GPU binary still use.
 
 ALL_PARITY_CASES = [
     (case_id, base_yaml, deep_merge(DETERMINISTIC_FFT_PLANNING_OVERLAY, overlay or {}), prefix)
-    for case_id, base_yaml, overlay, prefix in PARITY_CASES + SPIN_AND_SMEARING_PARITY_CASES
+    for case_id, base_yaml, overlay, prefix in PARITY_CASES
+    + SPIN_AND_SMEARING_PARITY_CASES
+    + KINETIC_ENERGY_DENSITY_PARITY_CASES
 ]
 CASE_IDS = [case[0] for case in ALL_PARITY_CASES]
 

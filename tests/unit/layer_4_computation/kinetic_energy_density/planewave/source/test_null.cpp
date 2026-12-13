@@ -17,6 +17,8 @@ TEST(NullPlanewaveKineticEnergyDensitySource, GivesNothingToSolveOrSave) {
     null_source.hand_kinetic_potential_to(solver, 0);
     EXPECT_TRUE(solver.kinetic_potentials.empty());
     EXPECT_EQ(null_source.potential_energy(), 0.0);
+    // No τ to settle: the cycle's convergence is the density's alone.
+    EXPECT_EQ(null_source.residual(), 0.0);
 
     std::vector<std::vector<Real>> kinetic_energy_density{{3.0}};
     std::vector<std::vector<Real>> derivative{{4.0}};

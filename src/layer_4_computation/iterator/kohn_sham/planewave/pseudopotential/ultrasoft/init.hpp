@@ -12,17 +12,19 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "layer_0_core/math/linear_algebra/blas.hpp"
 
 #include "layer_3_representation/charge_density/planewave/pseudopotential/init.hpp"
 #include "layer_3_representation/effective_potential/planewave/pseudopotential/ultrasoft/init.hpp"
+#include "layer_3_representation/pseudopotential/init.hpp"
 #include "layer_3_representation/pseudopotential/planewave/kleinman_bylander_projector_set.hpp"
+#include "layer_3_representation/pseudopotential/set.hpp"
 #include "layer_3_representation/quantum_system/kohn_sham/planewave/ultrasoft/init.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/pseudopotential/init.hpp"
-#include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
-#include "layer_4_computation/kinetic_energy_density/planewave/source/refusing.hpp"
 
 namespace q3 {
 using namespace q3::blas;
@@ -57,17 +59,29 @@ class UltrasoftPlanewavePseudopotentialKohnShamSCFIterator
 
   protected:
     /**
-     * Ultrasoft and PAW densities carry an augmentation part, and so would their
-     * kinetic energy density; that part is not implemented, so a functional that
-     * reads τ is offered a refusal, which stops the run at the first evaluation
-     * of the functional, before the first solve, rather than the plane-wave part
-     * alone. A functional that does not read τ gets the null source instead.
+     * An ultrasoft density carries an augmentation part, and so would its
+     * kinetic energy density; a run with these datasets takes that part, and
+     * each core's τ, from the datasets themselves. So a functional that reads
+     * τ runs only if every dataset can give its part, and is otherwise refused
+     * with the first dataset's own reason
+     * (Pseudopotential::kinetic_energy_density_refusal()), which stops the run
+     * at the first evaluation of the functional, before the first solve,
+     * rather than run with a part missing. An ultrasoft dataset always
+     * refuses: it has nothing to build the augmentation of τ from. The PAW
+     * iterator, whose datasets do, builds τ beside this check.
      */
-    std::unique_ptr<PlanewaveKineticEnergyDensitySource> create_kinetic_energy_density() override {
-        return std::make_unique<RefusingPlanewaveKineticEnergyDensitySource>(
-            "This exchange-correlation functional depends on the kinetic energy density, "
-            "which is implemented for norm-conserving pseudopotentials only: the "
-            "augmentation part that ultrasoft and PAW datasets add to it is missing.");
+    [[nodiscard]] std::optional<std::string> kinetic_energy_density_refusal() const override {
+        const PseudopotentialSet& pseudopotential_set =
+            quantum_system_snapshot_->pseudopotential_basis().pseudopotential_set();
+        for (int species_index = 0; species_index < static_cast<int>(pseudopotential_set.size());
+             species_index++) {
+            std::optional<std::string> refusal =
+                pseudopotential_set[species_index].kinetic_energy_density_refusal();
+            if (refusal) {
+                return refusal;
+            }
+        }
+        return std::nullopt;
     }
 
     Matrix<Real> projector_overlap_coefficients_;

@@ -61,9 +61,14 @@
 #include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/init.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/own.hpp"
 #include "layer_4_computation/iterator/kohn_sham/planewave/internal/kinetic_energy_density_source_offer/replacing.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/factory.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/core/von_weizsaecker.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/internal/residual.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/computed.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/factory.hpp"
 #include "layer_4_computation/kinetic_energy_density/planewave/source/init.hpp"
+#include "layer_4_computation/kinetic_energy_density/planewave/source/refusing.hpp"
 #include "layer_4_computation/state/internal/energies/kohn_sham/planewave/norm_conserving/init.hpp"
 #include "layer_4_computation/state/kohn_sham/planewave/norm_conserving/init.hpp"
 
@@ -110,6 +115,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         data.total_potential_g = total_potential_g_;
         data.total_potential_g_by_spin = total_potential_g_by_spin_;
         data.exchange_correlation_potential_g = exchange_correlation_potential_g();
+        data.core_charge_exchange_correlation_potential_g =
+            core_charge_exchange_correlation_potential_g_;
         data.exchange_correlation_position_derivative = exchange_correlation_position_derivative_;
         data.real_space_potential = real_space_potential_;
         data.planewave_basis = &planewave_basis_;
@@ -371,7 +378,7 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
      * with an NLCC dataset at 25 Ry: with the core charge, V_xc(G = 0) was
      * -0.6750 Ry against pw2bgw's -0.6524 Ry. The base calculator is the one
      * that adds no core charge (see
-     * NormConservingPlanewaveEffectivePotentialCalculator); without NLCC the
+     * PseudopotentialPlanewaveEffectivePotentialCalculator); without NLCC the
      * two coincide. Touches none of the iterator's own potentials or energies.
      */
     [[nodiscard]] std::vector<Complex> valence_exchange_correlation_potential_g_of(
@@ -435,9 +442,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     std::optional<PseudopotentialSet> owned_pseudopotential_set_;
     /// Set once the geometry-dependent D3(BJ) dispersion energy has been computed.
     bool dispersion_energy_computed_ = false;
-    /// Persistent effective potential calculator (caches real-space core charge density).
-    std::unique_ptr<NormConservingPlanewaveEffectivePotentialCalculator>
-        effective_potential_calculator_;
+    /// The effective potential calculator, built on first use and kept for the run.
+    std::unique_ptr<PlanewaveEffectivePotentialCalculator> effective_potential_calculator_;
     /// The τ source of this run; chosen in initialize_single_particle_states().
     std::unique_ptr<PlanewaveKineticEnergyDensitySource> kinetic_energy_density_;
     /**
@@ -447,6 +453,14 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
      */
     std::unique_ptr<PlanewaveKineticEnergyDensitySourceOffer> kinetic_energy_density_source_offer_ =
         std::make_unique<OwnPlanewaveKineticEnergyDensitySourceOffer>();
+    /**
+     * How far the orbitals' τ moved at the last orbitals_changed(), Rydberg; see
+     * is_iteration_converged(). Unconverged until measured, and zero from the
+     * first measurement on for a functional that does not read τ.
+     */
+    Real kinetic_energy_density_residual_{unmeasured_kinetic_energy_density_residual};
+    /// ∂E_xc/∂ρ_core of the last evaluation, spin-averaged, in G-space (EffectivePotentialResult).
+    std::vector<Complex> core_charge_exchange_correlation_potential_g_;
     /// ∂E_xc/∂R_a of the last evaluation; absent for a functional of the density alone.
     std::optional<std::vector<Vector3D>> exchange_correlation_position_derivative_;
     /// Set by offer_starting_wavefunctions(): where a previous geometry left its wfc<k>.dat.
@@ -1179,6 +1193,17 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
      */
     void orbitals_changed() override {
         kinetic_energy_density().orbitals_changed(charge_density_real_);
+        kinetic_energy_density_residual_ = kinetic_energy_density().residual();
+        /**
+         * Like the density residual (compute_residual_between()), this gates the
+         * exit of the cycle, and τ is symmetrized through each rank's own
+         * transforms, so the pools must branch on one value: the largest.
+         */
+        if (execution_policy_ != nullptr && execution_policy_->number_of_pools() > 1) {
+            execution_policy_->reduce_scalar_max(kinetic_energy_density_residual_);
+        }
+        log::debug("     kinetic energy density residual = {:.3e} Ry",
+                   kinetic_energy_density_residual_);
     }
 
     /**
@@ -1201,11 +1226,23 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
      * unlike `density_residual_`, it needs no `reduce_scalar_max` of its own
      * (see that residual's docstring for why *it* needs one: per-rank FFTW
      * plan noise, which nothing in the damping step re-introduces).
+     *
+     * The same holds for a functional that reads the kinetic energy density τ:
+     * τ is not mixed, and the v_τ in the Hamiltonian was built from the τ of the
+     * diagonalization before, so the density can be self-consistent while τ,
+     * and v_τ after it, still move. `kinetic_energy_density_residual_` is what
+     * the τ source measured at this iteration's `orbitals_changed()`, which
+     * `perform_iteration()` runs before this is checked. It is an energy of the
+     * same order in the distance from self-consistency as the density residual
+     * (kinetic_energy_density_residual() says why), hence the same threshold. A
+     * functional that does not read τ has the null source, whose residual is
+     * zero, so this term is always true for it and decides nothing.
      */
     bool is_iteration_converged() const override {
         return PlanewaveKohnShamSCFIterator::is_iteration_converged() &&
                (hubbard_manifolds_.empty() || !hubbard_occupation_mixer_.damping_active() ||
-                hubbard_occupation_residual_ < convergence_threshold_);
+                hubbard_occupation_residual_ < convergence_threshold_) &&
+               kinetic_energy_density_residual_ < convergence_threshold_;
     }
 
     /**
@@ -1974,6 +2011,8 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
         total_potential_g_by_spin_ = std::move(effective_potential.total_potential_g_by_spin);
         exchange_correlation_potential_g_ =
             std::move(effective_potential.exchange_correlation_potential_g);
+        core_charge_exchange_correlation_potential_g_ =
+            std::move(effective_potential.core_charge_exchange_correlation_potential_g);
         exchange_correlation_position_derivative_ =
             std::move(effective_potential.exchange_correlation_position_derivative);
         energies_.hartree_energy = effective_potential.hartree_energy;
@@ -1989,21 +2028,49 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     }
 
     /**
-     * The effective potential calculator, created on first use and kept, since it
-     * caches the real-space core charge density.
+     * The effective potential calculator, created on first use and kept: the
+     * core τ it is given for a functional that reads τ is built from the
+     * datasets once, when it is.
      */
-    NormConservingPlanewaveEffectivePotentialCalculator& effective_potential_calculator() {
+    PlanewaveEffectivePotentialCalculator& effective_potential_calculator() {
         if (!effective_potential_calculator_) {
-            effective_potential_calculator_ =
-                std::make_unique<NormConservingPlanewaveEffectivePotentialCalculator>(
-                    planewave_basis_,
-                    crystal_structure(),
-                    *exchange_correlation_,
-                    *execution_policy_,
-                    quantum_system_snapshot_->pseudopotential_basis()
-                        .core_charge_density_reciprocal());
+            effective_potential_calculator_ = create_effective_potential_calculator();
         }
         return *effective_potential_calculator_;
+    }
+
+    /**
+     * The effective potential calculator of every kind of pseudopotential: the
+     * one whose exchange-correlation sees the datasets' core charge. What
+     * differs between the kinds is the kinetic energy density that charge
+     * carries, so that alone is the iterator's to say
+     * (create_core_kinetic_energy_density()), and only for a functional that
+     * reads τ (create_planewave_core_kinetic_energy_density()).
+     */
+    [[nodiscard]] std::unique_ptr<PlanewaveEffectivePotentialCalculator>
+    create_effective_potential_calculator() {
+        const auto& pseudopotential_basis = quantum_system_snapshot_->pseudopotential_basis();
+        return std::make_unique<PseudopotentialPlanewaveEffectivePotentialCalculator>(
+            planewave_basis_,
+            crystal_structure(),
+            *exchange_correlation_,
+            *execution_policy_,
+            pseudopotential_basis.core_charge_density_reciprocal(),
+            pseudopotential_basis.core_charge_density_real(),
+            create_planewave_core_kinetic_energy_density(
+                *exchange_correlation_, [this] { return create_core_kinetic_energy_density(); }));
+    }
+
+    /**
+     * The kinetic energy density the datasets' core charge carries for a
+     * functional that reads τ, for this kind of pseudopotential: here a charge
+     * that comes with none, which is given the least a density can have. An
+     * iterator whose datasets say what τ their core charge carries overrides
+     * it. Asked only when the run's functional reads τ.
+     */
+    [[nodiscard]] virtual std::unique_ptr<PlanewaveCoreKineticEnergyDensity>
+    create_core_kinetic_energy_density() {
+        return std::make_unique<VonWeizsaeckerPlanewaveCoreKineticEnergyDensity>();
     }
 
     /// The τ this SCF offers its functional; chosen when the run starts.
@@ -2017,13 +2084,40 @@ class PlanewavePseudopotentialKohnShamSCFIterator : public PlanewaveKohnShamSCFI
     }
 
     /**
-     * The τ source this run offers a functional that reads τ, for this kind of
-     * pseudopotential: built from the orbitals here. An iterator whose
-     * pseudopotentials add a part to τ that is not implemented overrides it to
-     * offer a refusal. Built for every run, and dropped unless the functional
-     * reads τ, so building it computes nothing.
+     * The τ source this run offers a functional that reads τ: a refusal, with
+     * the reason, when one of the run's datasets cannot give its part of τ
+     * (kinetic_energy_density_refusal()), and otherwise τ from the orbitals,
+     * as this kind of pseudopotential builds it
+     * (create_orbital_kinetic_energy_density()). Built for every run, and
+     * dropped unless the functional reads τ: building it computes no τ, and
+     * asking the datasets costs only what a PAW dataset's answer does, its core
+     * τ built on its radial grid (PawCoreKineticEnergyDensity::refusal()).
      */
-    virtual std::unique_ptr<PlanewaveKineticEnergyDensitySource> create_kinetic_energy_density() {
+    std::unique_ptr<PlanewaveKineticEnergyDensitySource> create_kinetic_energy_density() {
+        const std::optional<std::string> refusal = kinetic_energy_density_refusal();
+        if (refusal) {
+            return std::make_unique<RefusingPlanewaveKineticEnergyDensitySource>(*refusal);
+        }
+        return create_orbital_kinetic_energy_density();
+    }
+
+    /**
+     * Why a functional that reads τ cannot run with this run's datasets; none
+     * here. A run of norm-conserving datasets takes τ from the orbitals and
+     * gives a core charge the least τ a density can have, so it needs nothing
+     * more of its datasets. An iterator whose datasets must give parts of τ of
+     * their own overrides this.
+     */
+    [[nodiscard]] virtual std::optional<std::string> kinetic_energy_density_refusal() const {
+        return std::nullopt;
+    }
+
+    /**
+     * τ from the orbitals, for this kind of pseudopotential; consistent with the valence density
+     * here.
+     */
+    [[nodiscard]] virtual std::unique_ptr<PlanewaveKineticEnergyDensitySource>
+    create_orbital_kinetic_energy_density() {
         return std::make_unique<ComputedPlanewaveKineticEnergyDensitySource>(
             planewave_basis_,
             crystal_structure(),

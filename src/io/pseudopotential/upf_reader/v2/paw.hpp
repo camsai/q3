@@ -11,6 +11,9 @@
  *                   PP_AE_VLOC (all-electron local potential)
  *   PP_MULTIPOLES → multipole moments of the augmentation channels
  *   PP_AUGMENTATION attributes → shape, cutoff radius and index, l_max
+ *   PP_GIPAW_CORE_ORBITALS → the frozen core's orbitals, when the file has
+ *                   them (they are reconstruction data, so not every PAW
+ *                   file does)
  *
  * Must run after UPFv2Reader and UltrasoftUPFv2Reader have populated the base
  * and augmentation fields: a PAW dataset carries the ultrasoft augmentation
@@ -22,10 +25,15 @@
  * PP_FULL_WFC block so the two never mix.
  */
 
+#include <cstddef>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "io/logger.hpp"
 #include "io/pseudopotential/upf_reader/utilities.hpp"
+#include "layer_3_representation/pseudopotential/internal/core_orbital.hpp"
 #include "layer_3_representation/pseudopotential/paw/init.hpp"
 
 namespace q3 {
@@ -47,6 +55,7 @@ class PawUPFv2Reader {
         read_augmentation_metadata();
         read_partial_waves();
         read_paw_block();
+        read_core_orbitals();
         read_multipole_moments();
         log_summary();
     }
@@ -186,6 +195,98 @@ class PawUPFv2Reader {
             pseudopotential_.mesh_size, 0.0);
     }
 
+    /**
+     * The frozen core's orbitals, PP_GIPAW_CORE_ORBITAL.N inside
+     * PP_GIPAW_CORE_ORBITALS, each with its n and l.
+     *
+     * A file without the section is read with no core orbitals: they are
+     * needed only by a functional that reads the kinetic energy density, and
+     * the refusal belongs where they are asked for, not here. A section that
+     * is present but cannot be read is malformed, and is refused: one with no
+     * closing tag, a count or a quantum number that is missing or not an
+     * integer, an orbital the count promises and the section lacks, and an
+     * (n, l) that is no shell. The orbitals' labels are not read: they are the
+     * generator's, and can be wrong (silicon's 2p is labelled "2S").
+     */
+    void read_core_orbitals() {
+        using namespace upf_utilities;
+        const std::string block_name = "PP_GIPAW_CORE_ORBITALS";
+        const std::size_t block_start =
+            find_opening_tag(content_, block_name, 0, std::string::npos);
+        if (block_start == std::string::npos)
+            return;
+        const std::size_t block_tag_end = content_.find('>', block_start);
+        // A self-closing section holds nothing, and ends where its tag does.
+        const bool self_closing = block_tag_end != std::string::npos && block_tag_end > 0 &&
+                                  content_[block_tag_end - 1] == '/';
+        const std::size_t block_end =
+            self_closing ? block_tag_end : content_.find("</" + block_name + ">", block_start);
+        if (block_end == std::string::npos)
+            throw std::runtime_error("Malformed PAW UPF file " + source_description_ +
+                                     ": unterminated " + block_name + " section");
+
+        const int number_of_orbitals =
+            required_integer_value(trim(xml_attribute_named_exactly(
+                                       content_.substr(block_start, block_tag_end - block_start),
+                                       "number_of_core_orbitals")),
+                                   block_name,
+                                   "number_of_core_orbitals",
+                                   source_description_);
+        if (number_of_orbitals < 0)
+            throw std::runtime_error("Malformed PAW UPF file " + source_description_ + ": " +
+                                     block_name + " states " + std::to_string(number_of_orbitals) +
+                                     " core orbitals");
+
+        pseudopotential_.core_orbitals.clear();
+        for (int orbital_index = 1; orbital_index <= number_of_orbitals; orbital_index++) {
+            pseudopotential_.core_orbitals.push_back(
+                read_core_orbital("PP_GIPAW_CORE_ORBITAL." + std::to_string(orbital_index),
+                                  block_name,
+                                  block_start,
+                                  block_end));
+        }
+    }
+
+    /**
+     * One core orbital: the element `name` between `block_start` and
+     * `block_end`, the bounds of the section `block_name`, with its n, its l
+     * and its values on the dataset's radial mesh. Refuses an orbital that is
+     * missing or has no closing tag, a quantum number that is missing or not
+     * an integer, and an (n, l) that is no shell.
+     */
+    [[nodiscard]] CoreOrbital read_core_orbital(const std::string& name,
+                                                const std::string& block_name,
+                                                std::size_t block_start,
+                                                std::size_t block_end) const {
+        using namespace upf_utilities;
+        const std::size_t position = find_opening_tag(content_, name, block_start, block_end);
+        if (position == std::string::npos)
+            throw std::runtime_error("Malformed PAW UPF file " + source_description_ +
+                                     ": missing " + name + " inside " + block_name);
+        const std::size_t tag_end = content_.find('>', position);
+        const std::size_t close_position = content_.find("</" + name + ">", tag_end);
+        if (close_position == std::string::npos || close_position > block_end)
+            throw std::runtime_error("Malformed PAW UPF file " + source_description_ + ": " + name +
+                                     " has no closing tag, so it holds no values");
+        const std::string tag_line = content_.substr(position, tag_end - position);
+
+        CoreOrbital orbital;
+        orbital.principal_quantum_number = required_integer_value(
+            trim(xml_attribute_named_exactly(tag_line, "n")), name, "n", source_description_);
+        orbital.angular_momentum = required_integer_value(
+            trim(xml_attribute_named_exactly(tag_line, "l")), name, "l", source_description_);
+        if (orbital.angular_momentum < 0 ||
+            orbital.angular_momentum >= orbital.principal_quantum_number)
+            throw std::runtime_error(
+                "Malformed PAW UPF file " + source_description_ + ": " + name +
+                " states n = " + std::to_string(orbital.principal_quantum_number) + " and l = " +
+                std::to_string(orbital.angular_momentum) + ", which is no shell (0 <= l < n)");
+        orbital.radial_values =
+            xml_data(content_.substr(tag_end + 1, close_position - tag_end - 1));
+        orbital.radial_values.resize(pseudopotential_.mesh_size, 0.0);
+        return orbital;
+    }
+
     void read_multipole_moments() {
         using namespace upf_utilities;
         int number_of_channels = pseudopotential_.number_of_projectors;
@@ -246,12 +347,15 @@ class PawUPFv2Reader {
     }
 
     void log_summary() {
-        log::info("     UPFv2 PAW: {} channels, aug shape={} r_aug={:.4f} bohr (index {}) l_max={}",
-                  pseudopotential_.number_of_projectors,
-                  pseudopotential_.augmentation_shape,
-                  pseudopotential_.augmentation_cutoff_radius,
-                  pseudopotential_.augmentation_cutoff_radius_index,
-                  pseudopotential_.maximum_angular_momentum_augmentation);
+        log::info(
+            "     UPFv2 PAW: {} channels, aug shape={} r_aug={:.4f} bohr (index {}) l_max={}, "
+            "{} core orbitals",
+            pseudopotential_.number_of_projectors,
+            pseudopotential_.augmentation_shape,
+            pseudopotential_.augmentation_cutoff_radius,
+            pseudopotential_.augmentation_cutoff_radius_index,
+            pseudopotential_.maximum_angular_momentum_augmentation,
+            pseudopotential_.core_orbitals.size());
     }
 
     PawPseudopotential& pseudopotential_;

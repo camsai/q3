@@ -1,0 +1,42 @@
+name: Cancel runs of a closed pull request
+
+# A pull request's runs build its merge commit, and every workflow's
+# concurrency group for a pull request is keyed on refs/pull/N/merge. Merging
+# it pushes to main, which starts the same workflows again under
+# refs/heads/main -- another group -- so nothing cancelled the pull request's
+# last runs: a merge ran the whole suite twice side by side, once for a pull
+# request that no longer exists. A pull request closed without merging left its
+# runs going too. This cancels them the moment the pull request closes.
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    # A fork's pull request gets a read-only token, which cannot cancel.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cancel the pull request's unfinished runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          THIS_RUN: ${{ github.run_id }}
+        run: |
+          for status in queued waiting pending requested in_progress; do
+            gh run list --repo "$REPOSITORY" --branch "$HEAD_BRANCH" \
+              --event pull_request --status "$status" --limit 100 \
+              --json databaseId,workflowName --jq '.[] | "\(.databaseId) \(.workflowName)"'
+          done | sort -u | while read -r run_id workflow_name; do
+            if [ "$run_id" = "$THIS_RUN" ]; then
+              continue
+            fi
+            echo "Cancelling run $run_id ($workflow_name)"
+            gh run cancel "$run_id" --repo "$REPOSITORY" || echo "  (already finished)"
+          done

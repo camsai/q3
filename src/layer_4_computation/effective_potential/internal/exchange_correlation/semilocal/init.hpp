@@ -37,6 +37,11 @@ class SemilocalExchangeCorrelationFunctional : public XCFunctional,
         return *this;
     }
 
+    /// Hand `receiver` this functional as the pointwise form without the kinetic energy density.
+    void give_pointwise_form_to(PointwiseFormReceiver& receiver) const override {
+        receiver.take(pointwise());
+    }
+
     /// None: the stress's exchange-correlation terms are this functional's point-by-point ones.
     [[nodiscard]] std::optional<std::string> missing_stress_term() const override {
         return std::nullopt;

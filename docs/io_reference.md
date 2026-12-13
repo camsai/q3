@@ -65,7 +65,8 @@ Schema path: `model`.
 (Perdew-Zunger LDA, alias `LDA`), `PBE`, `PBEsol`, `BLYP`, `revPBE`, `RPBE`
 (Hammer-Hansen-Norskov exchange with PBE correlation); the meta-GGAs `r2SCAN`, `SCAN` and
 `TPSS`, which read the kinetic energy density and so need norm-conserving
-pseudopotentials and compute no stress; generic `"libxc:<X>:<C>"` where each half is either a LibXC id or a
+pseudopotentials or PAW datasets that tabulate their core orbitals (an ultrasoft dataset
+is refused), and compute no stress; generic `"libxc:<X>:<C>"` where each half is either a LibXC id or a
 LibXC name (`"libxc:117:130"` and `"libxc:gga_x_rpbe:gga_c_pbe"` are the same
 functional, and a pair of meta-GGAs such as `"libxc:mgga_x_r2scan:mgga_c_r2scan"` is
 r2SCAN); or QE's `"XC-iii-jjj-kkk-lll"` form (`src/layer_4_computation/effective_potential/internal/exchange_correlation/factory.hpp`).

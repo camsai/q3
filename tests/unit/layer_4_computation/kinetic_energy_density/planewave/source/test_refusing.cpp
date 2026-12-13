@@ -32,6 +32,7 @@ TEST(RefusingPlanewaveKineticEnergyDensitySource, RefusesEveryUseWithItsReason) 
     std::vector<std::vector<Real>> derivative_by_spin;
 
     expect_refusal([&] { refusing.begin_evaluation(); }, reason);
+    expect_refusal([&] { (void)refusing.residual(); }, reason);
     expect_refusal([&] { (void)refusing.values(0); }, reason);
     expect_refusal([&] { refusing.add_derivative(0, {1.0}); }, reason);
     expect_refusal([&] { refusing.orbitals_changed({{1.0}}); }, reason);

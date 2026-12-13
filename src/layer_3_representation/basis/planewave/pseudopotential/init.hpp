@@ -160,12 +160,8 @@ class NormConservingPlanewaveBasis {
 
         table_timer.emplace("setup.pseudopotential.core_charge_g");
         // Step 8: Compute NLCC core charge density in G-space from pre-tabulated values
-        core_charge_data_.initialize(crystal_structure,
-                                     planewave_basis,
-                                     pseudopotential_set_,
-                                     g_vector_magnitudes,
-                                     cell_volume,
-                                     core_charge_density_table_);
+        core_charge_data_.initialize(
+            crystal_structure, planewave_basis, pseudopotential_set_, core_charge_density_table_);
     }
 
     // ─── PlanewaveBasis access ──────────────────────────────────────
@@ -294,6 +290,11 @@ class NormConservingPlanewaveBasis {
      */
     [[nodiscard]] const std::vector<Complex>& core_charge_density_reciprocal() const {
         return core_charge_data_.core_charge_density_reciprocal();
+    }
+
+    /// The same core charge on the density grid points this process owns; empty without NLCC.
+    [[nodiscard]] const std::vector<Real>& core_charge_density_real() const {
+        return core_charge_data_.core_charge_density_real();
     }
 
     /**

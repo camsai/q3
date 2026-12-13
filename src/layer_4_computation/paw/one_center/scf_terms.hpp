@@ -30,10 +30,15 @@
  * channel expansion — is built once at construction. Only the per-atom radial
  * work repeats each step, which is why the one-center cost stays negligible
  * next to the plane-wave side.
+ *
+ * How one atom's terms are computed from its occupancies depends on what the
+ * run's functional reads on the radial grid, and is a OneCenterAtomTerms
+ * (atom_terms/): the density and its gradient, or the kinetic energy density
+ * as well. This driver is handed one when it is built and calls it for every
+ * atom; everything around that call is the same for both.
  */
 
 #include <algorithm>
-#include <array>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -49,13 +54,13 @@
 #include "layer_1_structure/crystal/crystal.hpp"
 #include "layer_3_representation/pseudopotential/paw/init.hpp"
 #include "layer_3_representation/pseudopotential/set.hpp"
-#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/internal/pointwise.hpp"
-#include "layer_4_computation/paw/one_center/angular_grid.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/init.hpp"
+#include "layer_4_computation/paw/one_center/atom_terms/internal/result.hpp"
 #include "layer_4_computation/paw/one_center/convention/factory.hpp"
-#include "layer_4_computation/paw/one_center/d_matrix.hpp"
+#include "layer_4_computation/paw/one_center/convention/init.hpp"
 #include "layer_4_computation/paw/one_center/densities.hpp"
 #include "layer_4_computation/paw/one_center/energy.hpp"
-#include "layer_4_computation/paw/one_center/gradient.hpp"
+#include "layer_4_computation/paw/one_center/species_context.hpp"
 
 namespace q3 {
 namespace paw_one_center {
@@ -81,46 +86,29 @@ inline bool channel_expansion_matches_projectors(const PawPseudopotential& pseud
     return true;
 }
 
-/// Everything reusable across SCF steps for one species.
-struct SpeciesOneCenterContext {
-    const PawPseudopotential* pseudopotential{nullptr};
-    ChannelExpansion expansion;
-    GauntCoefficientTable gaunt;
-    std::vector<AngularPoint> angular_grid;
-    std::vector<std::vector<Real>> harmonics;
-    std::vector<std::vector<std::array<Real, 3>>> harmonic_gradients;
-    bool gradient_corrected{false};
-
-    /**
-     * How this dataset's one-center numbers are referenced. Owned per species
-     * because it caches that species' reference state.
-     */
-    std::shared_ptr<PawOneCenterConvention> convention;
-
-    [[nodiscard]] int number_of_channels() const {
-        return expansion.size();
-    }
-};
-
 /**
  * One-center energy and D correction for every atom, refreshed per SCF step.
  *
- * Constructed once per calculation; `update()` is the per-step call. Species
- * that are not PAW are simply absent from the context list and contribute
- * nothing, so a mixed PAW/ultrasoft cell needs no special case.
+ * Constructed once per calculation; `update()` is the per-step call. A species
+ * that is not PAW keeps an empty context, with no dataset, and its atoms
+ * contribute nothing, so a mixed PAW/ultrasoft cell needs no special case.
  */
 class PawOneCenterTerms {
   public:
     /**
-     * @param angular_order  drives the Gauss(θ)×uniform(φ) grid size; must be
-     *                       at least the largest density L, and is set from the
-     *                       dataset rather than fixed here
+     * Build every PAW species' context and the conventions' reference states.
+     *
+     * @param atom_terms     how one atom's terms are computed from its
+     *                       occupancies, which is where the run's functional
+     *                       comes in (create_one_center_atom_terms())
+     * @param angular_order  the least order of the Gauss(θ)×uniform(φ) grid;
+     *                       `atom_terms` raises it to what its functional needs
      */
     void build(const Crystal& crystal_structure,
                const PseudopotentialSet& pseudopotential_set,
-               const PointwiseExchangeCorrelation& functional,
+               std::unique_ptr<OneCenterAtomTerms> atom_terms,
                int angular_order = 0) {
-        functional_ = &functional;
+        atom_terms_ = std::move(atom_terms);
         int number_of_species = pseudopotential_set.size();
         contexts_.assign(number_of_species, SpeciesOneCenterContext{});
 
@@ -138,39 +126,17 @@ class PawOneCenterTerms {
             auto& context = contexts_[species_index];
             context.pseudopotential = paw;
             context.expansion = expand_channels(*paw);
+            context.gaunt =
+                generate_gaunt_coefficients(maximum_partial_wave_angular_momentum(*paw));
 
-            int maximum_angular_momentum = 0;
-            for (const auto& wave : paw->partial_waves_pseudo)
-                maximum_angular_momentum =
-                    std::max(maximum_angular_momentum, wave.angular_momentum);
-            context.gaunt = generate_gaunt_coefficients(maximum_angular_momentum);
-
-            int number_of_lm = density_lm_count(*paw);
-            context.gradient_corrected = functional.requires_density_gradient();
-            /**
-             * The grid must integrate products of harmonics up to the density's
-             * own largest L (2·l_max). GGA raises the effective angular order
-             * by one because the density gradient couples neighboring angular
-             * momenta. Without the increment, a d-channel density received
-             * only 15 azimuthal points rather than 18 and its highest gradient
-             * modes could alias. The dataset still drives the order unless the
-             * caller explicitly asks for more.
-             */
-            int density_order = 2 * maximum_angular_momentum;
-            int functional_order = density_order + (context.gradient_corrected ? 1 : 0);
-            int order = std::max(angular_order, functional_order);
-            context.angular_grid = build_angular_grid(order);
-            context.harmonics = tabulate_harmonics(context.angular_grid, number_of_lm);
-
-            if (context.gradient_corrected) {
-                context.harmonic_gradients =
-                    tabulate_harmonic_gradients(context.angular_grid, number_of_lm);
-            }
+            // The angular tables are sized by what the functional reads on them.
+            atom_terms_->prepare_species(context, angular_order);
 
             /**
              * The convention is prepared last because building its reference
              * state runs the full one-center engine once, which needs every
-             * table above already in place.
+             * table above already in place. What that evaluation reads of the
+             * functional is the run's atom terms' to say.
              */
             context.convention = create_one_center_convention(*paw);
             ReferenceStateInputs inputs;
@@ -179,9 +145,7 @@ class PawOneCenterTerms {
             inputs.gaunt = &context.gaunt;
             inputs.angular_grid = &context.angular_grid;
             inputs.harmonics = &context.harmonics;
-            inputs.harmonic_gradients =
-                context.gradient_corrected ? &context.harmonic_gradients : nullptr;
-            inputs.functional = &functional;
+            atom_terms_->describe_reference_state(context, inputs);
             context.convention->prepare(inputs);
             log::info("     PAW: {} one-center convention for {} (atomic Hxc {:.9f} Ry, "
                       "reference double counting {:.9f} Ry)",
@@ -418,38 +382,10 @@ class PawOneCenterTerms {
                         coefficients_for_spin[atom_index][first * number_of_channels + second];
         }
 
-        const auto& paw = *context.pseudopotential;
-        const auto* harmonic_gradients =
-            context.gradient_corrected ? &context.harmonic_gradients : nullptr;
-        std::vector<OneCenterEnergy> energies;
-        if (number_of_spins == 1) {
-            auto densities =
-                build_one_center_densities(paw, context.expansion, occupancies, context.gaunt, 0);
-            energies.push_back(
-                compute_one_center_energy_either_mode(paw,
-                                                      densities,
-                                                      context.angular_grid,
-                                                      context.harmonics,
-                                                      *functional_,
-                                                      harmonic_gradients,
-                                                      context.convention->options()));
-        } else {
-            std::vector<OneCenterDensities> densities_by_spin;
-            densities_by_spin.reserve(number_of_spins);
-            for (int spin = 0; spin < number_of_spins; spin++)
-                densities_by_spin.push_back(build_one_center_densities(
-                    paw, context.expansion, occupancies, context.gaunt, spin));
-            energies = compute_one_center_energy_spin(paw,
-                                                      densities_by_spin,
-                                                      context.angular_grid,
-                                                      context.harmonics,
-                                                      *functional_,
-                                                      harmonic_gradients,
-                                                      context.convention->options());
-        }
+        OneCenterAtomResult atom = atom_terms_->compute(context, occupancies);
 
         for (int spin = 0; spin < number_of_spins; spin++) {
-            const auto& energy = energies[static_cast<size_t>(spin)];
+            const auto& energy = atom.energies[static_cast<size_t>(spin)];
             Real* spin_block = record + layout.spin_block_offset(spin);
             spin_block[AtomRecordLayout::energy_slot] = energy.total();
             spin_block[AtomRecordLayout::all_electron_hartree_slot] =
@@ -457,8 +393,7 @@ class PawOneCenterTerms {
             spin_block[AtomRecordLayout::pseudo_hartree_slot] = energy.pseudo.hartree_energy;
             spin_block[AtomRecordLayout::all_electron_xc_slot] = energy.all_electron.xc_energy;
             spin_block[AtomRecordLayout::pseudo_xc_slot] = energy.pseudo.xc_energy;
-            auto d_matrix =
-                compute_one_center_d_matrix(paw, context.expansion, context.gaunt, energy);
+            auto& d_matrix = atom.d_matrices[static_cast<size_t>(spin)];
             context.convention->correct_d_matrix(d_matrix);
             std::copy(
                 d_matrix.begin(), d_matrix.end(), spin_block + AtomRecordLayout::d_matrix_slot);
@@ -523,7 +458,8 @@ class PawOneCenterTerms {
     std::vector<SpeciesOneCenterContext> contexts_;
     /// [spin][atom] — one entry for an unpolarized run, two for a polarized one.
     std::vector<std::vector<std::vector<Real>>> d_correction_by_spin_;
-    const PointwiseExchangeCorrelation* functional_{nullptr};
+    /// How one atom's terms are computed; handed over by build().
+    std::unique_ptr<OneCenterAtomTerms> atom_terms_;
     Real energy_{0.0};
     BranchTotals branch_totals_;
 

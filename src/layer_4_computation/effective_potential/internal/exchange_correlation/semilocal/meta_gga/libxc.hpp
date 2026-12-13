@@ -38,6 +38,13 @@
  * is the one XC_LibXC sets, 1e-10 electrons per bohr³. A negative density, which a
  * plane-wave density can have where it is near zero, is taken as zero, so such a
  * point adds nothing to the energy or to any derivative.
+ *
+ * Like every meta-GGA it is its own pointwise form
+ * (PointwiseMetaGGAExchangeCorrelation): compute() runs the same LibXC calls on
+ * whatever points it is handed, with τ among the inputs, for a receiver whose
+ * points carry weights of their own (the PAW one-center terms on their radial
+ * grids). It reads only the LibXC handles, which LibXC does not write while it
+ * evaluates, so concurrent calls are safe, as the form requires.
  */
 
 #include <algorithm>
@@ -56,6 +63,7 @@
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/init.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/internal/evaluation/internal/vector_field.hpp"
 #include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/init.hpp"
+#include "layer_4_computation/effective_potential/internal/exchange_correlation/semilocal/meta_gga/internal/pointwise.hpp"
 
 namespace q3 {
 
@@ -146,7 +154,6 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
         // LibXC's input layout: the channels (or pairs) of one point are adjacent.
         std::vector<double> rho(points * channels);
         std::vector<double> sigma(points * pairs.size());
-        std::vector<double> laplacian(points * channels, 0.0);
         std::vector<double> tau(points * channels);
         for (std::size_t point = 0; point < points; ++point) {
             for (std::size_t spin = 0; spin < channels; ++spin) {
@@ -165,45 +172,20 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
         }
 
         // Exchange and correlation, each evaluated by LibXC, summed.
-        std::vector<double> energy_per_particle(points, 0.0);
-        std::vector<double> density_derivative(points * channels, 0.0);
-        std::vector<double> sigma_derivative(points * pairs.size(), 0.0);
-        std::vector<double> kinetic_derivative(points * channels, 0.0);
-        std::vector<double> component_energy(points);
-        std::vector<double> component_density_derivative(points * channels);
-        std::vector<double> component_sigma_derivative(points * pairs.size());
-        std::vector<double> component_laplacian_derivative(points * channels);
-        std::vector<double> component_kinetic_derivative(points * channels);
-        for (const xc_func_type* component : {&exchange_, &correlation_}) {
-            /**
-             * LibXC writes ∂e/∂τ only for a functional that reads τ, and the
-             * Laplacian derivative only for one that reads the Laplacian; what it
-             * does not write stays zero.
-             */
-            std::fill(component_energy.begin(), component_energy.end(), 0.0);
-            std::fill(
-                component_density_derivative.begin(), component_density_derivative.end(), 0.0);
-            std::fill(component_sigma_derivative.begin(), component_sigma_derivative.end(), 0.0);
-            std::fill(
-                component_laplacian_derivative.begin(), component_laplacian_derivative.end(), 0.0);
-            std::fill(
-                component_kinetic_derivative.begin(), component_kinetic_derivative.end(), 0.0);
-            xc_mgga_exc_vxc(const_cast<xc_func_type*>(component),
-                            points,
-                            rho.data(),
-                            sigma.data(),
-                            laplacian.data(),
-                            tau.data(),
-                            component_energy.data(),
-                            component_density_derivative.data(),
-                            component_sigma_derivative.data(),
-                            component_laplacian_derivative.data(),
-                            component_kinetic_derivative.data());
-            add_into(energy_per_particle, component_energy);
-            add_into(density_derivative, component_density_derivative);
-            add_into(sigma_derivative, component_sigma_derivative);
-            add_into(kinetic_derivative, component_kinetic_derivative);
-        }
+        std::vector<double> energy_per_particle;
+        std::vector<double> density_derivative;
+        std::vector<double> sigma_derivative;
+        std::vector<double> kinetic_energy_density_derivative;
+        evaluate_components(points,
+                            channels,
+                            pairs.size(),
+                            rho,
+                            sigma,
+                            tau,
+                            energy_per_particle,
+                            density_derivative,
+                            sigma_derivative,
+                            kinetic_energy_density_derivative);
 
         Real energy = 0.0;
         for (std::size_t point = 0; point < points; ++point) {
@@ -221,7 +203,7 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
                           energy_per_particle,
                           density_derivative,
                           sigma_derivative,
-                          kinetic_derivative);
+                          kinetic_energy_density_derivative);
         }
 
         // Hartree to Rydberg, then one push of each derivative per channel.
@@ -248,18 +230,18 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
         }
         for (std::size_t spin = 0; spin < channels; ++spin) {
             std::vector<Real> channel_density_derivative(points);
-            std::vector<Real> channel_kinetic_derivative(points);
+            std::vector<Real> channel_kinetic_energy_density_derivative(points);
             for (std::size_t point = 0; point < points; ++point) {
                 channel_density_derivative[point] =
                     to_rydberg * density_derivative[point * channels + spin];
-                channel_kinetic_derivative[point] =
-                    to_rydberg * kinetic_derivative[point * channels + spin];
+                channel_kinetic_energy_density_derivative[point] =
+                    to_rydberg * kinetic_energy_density_derivative[point * channels + spin];
             }
             evaluation.add_density_derivative(static_cast<int>(spin), channel_density_derivative);
             evaluation.add_density_gradient_derivative(static_cast<int>(spin),
                                                        gradient_derivative[spin]);
-            evaluation.add_kinetic_energy_density_derivative(static_cast<int>(spin),
-                                                             channel_kinetic_derivative);
+            evaluation.add_kinetic_energy_density_derivative(
+                static_cast<int>(spin), channel_kinetic_energy_density_derivative);
         }
         return to_rydberg * energy * point_volume;
     }
@@ -267,6 +249,82 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
     /// The names LibXC gives the exchange and the correlation, joined by '+'.
     [[nodiscard]] std::string name() const override {
         return name_;
+    }
+
+    /// The spin mode the LibXC handles were initialized for.
+    [[nodiscard]] int number_of_spin_components() const override {
+        return number_of_spin_components_;
+    }
+
+    /**
+     * The functional at the points of the inputs, in the layout and units
+     * PointwiseMetaGGAExchangeCorrelation states: e per unit volume and its
+     * three partial derivatives, in Rydberg.
+     */
+    void compute(const std::vector<Real>& density,
+                 const std::vector<Real>& gradient_products,
+                 const std::vector<Real>& kinetic_energy_density,
+                 std::vector<Real>& energy_density,
+                 std::vector<Real>& density_derivative,
+                 std::vector<Real>& gradient_product_derivative,
+                 std::vector<Real>& kinetic_energy_density_derivative) const override {
+        const std::size_t channels = static_cast<std::size_t>(number_of_spin_components_);
+        const std::size_t number_of_pairs = number_of_gradient_products(number_of_spin_components_);
+        const std::size_t points = density.size() / channels;
+        if (density.size() != points * channels ||
+            gradient_products.size() != points * number_of_pairs ||
+            kinetic_energy_density.size() != points * channels) {
+            throw std::invalid_argument(
+                "The meta-GGA '" + name_ + "' was handed point arrays that do not agree: " +
+                std::to_string(density.size()) + " densities, " +
+                std::to_string(gradient_products.size()) + " gradient products and " +
+                std::to_string(kinetic_energy_density.size()) + " kinetic energy densities for " +
+                std::to_string(number_of_spin_components_) + " spin component(s)");
+        }
+        std::vector<double> rho(density.size());
+        for (std::size_t index = 0; index < density.size(); ++index) {
+            rho[index] = std::max(density[index], 0.0);
+        }
+        std::vector<double> energy_per_particle;
+        evaluate_components(points,
+                            channels,
+                            number_of_pairs,
+                            rho,
+                            gradient_products,
+                            kinetic_energy_density,
+                            energy_per_particle,
+                            density_derivative,
+                            gradient_product_derivative,
+                            kinetic_energy_density_derivative);
+
+        const Real to_rydberg = constants::electron_charge_squared_rydberg;
+        energy_density.resize(points);
+        for (std::size_t point = 0; point < points; ++point) {
+            ensure_finite(point,
+                          channels,
+                          number_of_pairs,
+                          rho,
+                          gradient_products,
+                          kinetic_energy_density,
+                          energy_per_particle,
+                          density_derivative,
+                          gradient_product_derivative,
+                          kinetic_energy_density_derivative);
+            Real total_density = 0.0;
+            for (std::size_t spin = 0; spin < channels; ++spin) {
+                total_density += rho[point * channels + spin];
+            }
+            energy_density[point] = to_rydberg * total_density * energy_per_particle[point];
+        }
+        for (Real& value : density_derivative) {
+            value *= to_rydberg;
+        }
+        for (Real& value : gradient_product_derivative) {
+            value *= to_rydberg;
+        }
+        for (Real& value : kinetic_energy_density_derivative) {
+            value *= to_rydberg;
+        }
     }
 
   private:
@@ -292,6 +350,66 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
     }
 
     /**
+     * LibXC's exchange plus its correlation at `points` points, in LibXC's own
+     * layout and units (Hartree, energy per particle): the sum of the two
+     * components' outputs, which are resized and overwritten. The Laplacian is
+     * handed over as zeros: no functional this class accepts reads it.
+     */
+    void evaluate_components(std::size_t points,
+                             std::size_t channels,
+                             std::size_t number_of_pairs,
+                             const std::vector<double>& rho,
+                             const std::vector<double>& sigma,
+                             const std::vector<double>& tau,
+                             std::vector<double>& energy_per_particle,
+                             std::vector<double>& density_derivative,
+                             std::vector<double>& sigma_derivative,
+                             std::vector<double>& kinetic_energy_density_derivative) const {
+        const std::vector<double> laplacian(points * channels, 0.0);
+        energy_per_particle.assign(points, 0.0);
+        density_derivative.assign(points * channels, 0.0);
+        sigma_derivative.assign(points * number_of_pairs, 0.0);
+        kinetic_energy_density_derivative.assign(points * channels, 0.0);
+        std::vector<double> component_energy(points);
+        std::vector<double> component_density_derivative(points * channels);
+        std::vector<double> component_sigma_derivative(points * number_of_pairs);
+        std::vector<double> component_laplacian_derivative(points * channels);
+        std::vector<double> component_kinetic_energy_density_derivative(points * channels);
+        for (const xc_func_type* component : {&exchange_, &correlation_}) {
+            /**
+             * LibXC writes ∂e/∂τ only for a functional that reads τ, and the
+             * Laplacian derivative only for one that reads the Laplacian; what it
+             * does not write stays zero.
+             */
+            std::fill(component_energy.begin(), component_energy.end(), 0.0);
+            std::fill(
+                component_density_derivative.begin(), component_density_derivative.end(), 0.0);
+            std::fill(component_sigma_derivative.begin(), component_sigma_derivative.end(), 0.0);
+            std::fill(
+                component_laplacian_derivative.begin(), component_laplacian_derivative.end(), 0.0);
+            std::fill(component_kinetic_energy_density_derivative.begin(),
+                      component_kinetic_energy_density_derivative.end(),
+                      0.0);
+            xc_mgga_exc_vxc(const_cast<xc_func_type*>(component),
+                            points,
+                            rho.data(),
+                            sigma.data(),
+                            laplacian.data(),
+                            tau.data(),
+                            component_energy.data(),
+                            component_density_derivative.data(),
+                            component_sigma_derivative.data(),
+                            component_laplacian_derivative.data(),
+                            component_kinetic_energy_density_derivative.data());
+            add_into(energy_per_particle, component_energy);
+            add_into(density_derivative, component_density_derivative);
+            add_into(sigma_derivative, component_sigma_derivative);
+            add_into(kinetic_energy_density_derivative,
+                     component_kinetic_energy_density_derivative);
+        }
+    }
+
+    /**
      * Refuse a point where LibXC returned a value that is not finite, naming the
      * point and its inputs. Without this a NaN reaches the potential and surfaces
      * a step later as a failed eigensolve.
@@ -305,11 +423,11 @@ class LibXCMetaGGAExchangeCorrelationFunctional : public MetaGGAExchangeCorrelat
                        const std::vector<double>& energy_per_particle,
                        const std::vector<double>& density_derivative,
                        const std::vector<double>& sigma_derivative,
-                       const std::vector<double>& kinetic_derivative) const {
+                       const std::vector<double>& kinetic_energy_density_derivative) const {
         bool finite = std::isfinite(energy_per_particle[point]);
         for (std::size_t spin = 0; spin < channels; ++spin) {
             finite = finite && std::isfinite(density_derivative[point * channels + spin]) &&
-                     std::isfinite(kinetic_derivative[point * channels + spin]);
+                     std::isfinite(kinetic_energy_density_derivative[point * channels + spin]);
         }
         for (std::size_t pair = 0; pair < number_of_pairs; ++pair) {
             finite = finite && std::isfinite(sigma_derivative[point * number_of_pairs + pair]);
